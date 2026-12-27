@@ -1,0 +1,452 @@
+"""Metadata extraction via ``yt-dlp --dump-single-json``.
+
+All information comes from yt-dlp's own JSON output; the application never
+scrapes websites. Extraction is fully asynchronous through QProcess.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import uuid
+from dataclasses import dataclass, field
+from typing import Any
+
+from PySide6.QtCore import QObject, Signal
+
+from ytdl_studio.engine.argument_builder import BuildContext, build_metadata_args
+from ytdl_studio.engine.error_classifier import ErrorInfo, classify_error, extract_error_line
+from ytdl_studio.engine.process_manager import ProcessManager
+from ytdl_studio.engine.yt_dlp_manager import YtDlpManager
+from ytdl_studio.utils.redaction import redact_text
+
+logger = logging.getLogger(__name__)
+
+_MAX_METADATA_BYTES = 64 * 1024 * 1024
+
+
+def _safe_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return int(value)
+    try:
+        text = str(value).strip()
+        if not text or text.lower() in {"na", "n/a", "none", "null"}:
+            return None
+        return int(float(text))
+    except (ValueError, TypeError):
+        return None
+
+
+def _safe_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        result = float(value)
+        return None if result != result else result
+    try:
+        text = str(value).strip()
+        if not text or text.lower() in {"na", "n/a", "none", "null"}:
+            return None
+        result = float(text)
+        return None if result != result else result
+    except (ValueError, TypeError):
+        return None
+
+
+def _safe_str(value: Any, default: str = "") -> str:
+    if value is None:
+        return default
+    return str(value)
+
+
+def _format_date(value: Any) -> str:
+    text = _safe_str(value).strip()
+    if len(text) == 8 and text.isdigit():
+        return f"{text[0:4]}-{text[4:6]}-{text[6:8]}"
+    return text
+
+
+@dataclass(frozen=True)
+class FormatInfo:
+    format_id: str
+    ext: str
+    resolution: str
+    width: int | None
+    height: int | None
+    fps: float | None
+    vcodec: str
+    acodec: str
+    filesize: int | None
+    tbr: float | None
+    abr: float | None
+    vbr: float | None
+    note: str
+    protocol: str
+    audio_channels: int | None
+    language: str
+    dynamic_range: str
+    format_note: str
+    container: str
+    raw: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)
+
+    @property
+    def has_video(self) -> bool:
+        return self.vcodec.lower() not in {"", "none"}
+
+    @property
+    def has_audio(self) -> bool:
+        return self.acodec.lower() not in {"", "none"}
+
+    @property
+    def kind(self) -> str:
+        if self.has_video and self.has_audio:
+            return "Video + Audio"
+        if self.has_video:
+            return "Video only"
+        if self.has_audio:
+            return "Audio only"
+        return "Unknown"
+
+    @property
+    def resolution_label(self) -> str:
+        if not self.has_video:
+            return "Audio only"
+        if self.height:
+            return f"{self.height}p"
+        return self.resolution or "Video"
+
+    @property
+    def vcodec_label(self) -> str:
+        return "—" if self.vcodec.lower() in {"", "none"} else self.vcodec
+
+    @property
+    def acodec_label(self) -> str:
+        return "—" if self.acodec.lower() in {"", "none"} else self.acodec
+
+
+def _parse_format(raw: dict[str, Any]) -> FormatInfo:
+    vcodec = _safe_str(raw.get("vcodec"), "none") or "none"
+    acodec = _safe_str(raw.get("acodec"), "none") or "none"
+    width = _safe_int(raw.get("width"))
+    height = _safe_int(raw.get("height"))
+    resolution = _safe_str(raw.get("resolution")).strip()
+    if not resolution:
+        if vcodec.lower() == "none" and acodec.lower() != "none":
+            resolution = "audio only"
+        elif width and height:
+            resolution = f"{width}x{height}"
+    filesize = _safe_int(raw.get("filesize"))
+    if filesize is None:
+        filesize = _safe_int(raw.get("filesize_approx"))
+    if filesize is not None and filesize <= 0:
+        filesize = None
+    return FormatInfo(
+        format_id=_safe_str(raw.get("format_id")),
+        ext=_safe_str(raw.get("ext")),
+        resolution=resolution,
+        width=width,
+        height=height,
+        fps=_safe_float(raw.get("fps")),
+        vcodec=vcodec,
+        acodec=acodec,
+        filesize=filesize,
+        tbr=_safe_float(raw.get("tbr")),
+        abr=_safe_float(raw.get("abr")),
+        vbr=_safe_float(raw.get("vbr")),
+        note=_safe_str(raw.get("note")),
+        protocol=_safe_str(raw.get("protocol")),
+        audio_channels=_safe_int(raw.get("audio_channels")),
+        language=_safe_str(raw.get("language")),
+        dynamic_range=_safe_str(raw.get("dynamic_range")),
+        format_note=_safe_str(raw.get("format_note")),
+        container=_safe_str(raw.get("container")),
+        raw=dict(raw),
+    )
+
+
+@dataclass(frozen=True)
+class MetadataEntry:
+    index: int
+    media_id: str
+    title: str
+    url: str
+    duration: float | None
+    uploader: str
+    thumbnail_url: str
+
+
+@dataclass(frozen=True)
+class MediaMetadata:
+    request_url: str
+    webpage_url: str
+    media_id: str
+    title: str
+    extractor: str
+    extractor_key: str
+    uploader: str
+    channel: str
+    duration: float | None
+    thumbnail_url: str
+    description: str
+    upload_date: str
+    view_count: int | None
+    like_count: int | None
+    is_playlist: bool
+    playlist_count: int | None
+    formats: tuple[FormatInfo, ...]
+    subtitle_languages: tuple[str, ...]
+    automatic_caption_languages: tuple[str, ...]
+    entries: tuple[MetadataEntry, ...]
+    live_status: str
+    age_limit: int | None
+    availability: str
+    webpage_domain: str
+    raw: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)
+
+    @property
+    def platform_label(self) -> str:
+        if self.extractor_key and self.extractor and self.extractor.lower() != self.extractor_key.lower():
+            return f"{self.extractor_key} ({self.extractor})"
+        return self.extractor_key or self.extractor or "Unknown"
+
+    @property
+    def all_subtitle_languages(self) -> tuple[str, ...]:
+        seen: list[str] = []
+        for lang in (*self.subtitle_languages, *self.automatic_caption_languages):
+            if lang not in seen:
+                seen.append(lang)
+        return tuple(seen)
+
+    @property
+    def uploader_label(self) -> str:
+        return self.uploader or self.channel or "—"
+
+    @property
+    def duration_label(self) -> str:
+        from ytdl_studio.utils.formatting import format_duration
+
+        return format_duration(self.duration)
+
+    @property
+    def view_count_label(self) -> str:
+        from ytdl_studio.utils.formatting import format_count
+
+        return format_count(self.view_count)
+
+    @property
+    def kind_label(self) -> str:
+        if self.is_playlist:
+            return f"Playlist · {self.playlist_count or len(self.entries) or '?'} items"
+        return "Single media"
+
+    @classmethod
+    def from_ytdlp(cls, data: dict[str, Any], request_url: str) -> "MediaMetadata":
+        if not isinstance(data, dict):
+            raise ValueError("yt-dlp returned an unexpected metadata structure.")
+        raw_entries = data.get("entries")
+        entries: list[MetadataEntry] = []
+        is_playlist = data.get("_type") in {"playlist", "multi_video"}
+        if isinstance(raw_entries, list):
+            if raw_entries and data.get("_type") not in {"video", "url"}:
+                is_playlist = True
+            for position, entry in enumerate(raw_entries, start=1):
+                if not isinstance(entry, dict):
+                    continue
+                entry_url = _safe_str(entry.get("webpage_url") or entry.get("url") or entry.get("original_url"))
+                entries.append(
+                    MetadataEntry(
+                        index=_safe_int(entry.get("playlist_index")) or position,
+                        media_id=_safe_str(entry.get("id")),
+                        title=_safe_str(entry.get("title"), "[Untitled]"),
+                        url=entry_url,
+                        duration=_safe_float(entry.get("duration")),
+                        uploader=_safe_str(entry.get("uploader") or entry.get("channel")),
+                        thumbnail_url=_safe_str(entry.get("thumbnail")),
+                    )
+                )
+        formats_raw = data.get("formats")
+        formats = tuple(
+            _parse_format(item) for item in formats_raw if isinstance(item, dict)
+        ) if isinstance(formats_raw, list) else ()
+
+        thumbnail = _safe_str(data.get("thumbnail"))
+        if not thumbnail:
+            thumbnails = data.get("thumbnails")
+            if isinstance(thumbnails, list):
+                for thumb in reversed(thumbnails):
+                    if isinstance(thumb, dict) and thumb.get("url"):
+                        thumbnail = _safe_str(thumb.get("url"))
+                        break
+
+        subtitles = data.get("subtitles")
+        automatic = data.get("automatic_captions")
+        extractor = _safe_str(data.get("extractor"))
+        extractor_key = _safe_str(data.get("extractor_key") or data.get("ie_key") or extractor)
+        uploader = _safe_str(data.get("uploader") or data.get("channel") or data.get("creator"))
+        channel = _safe_str(data.get("channel") or data.get("uploader"))
+        title = _safe_str(data.get("title") or data.get("fulltitle"), "Untitled")
+        if not title and entries:
+            title = f"Playlist ({len(entries)} items)"
+        webpage_url = _safe_str(data.get("webpage_url") or data.get("original_url") or request_url)
+        count = _safe_int(data.get("playlist_count"))
+        if is_playlist and count is None:
+            count = len(entries) or None
+
+        return cls(
+            request_url=request_url,
+            webpage_url=webpage_url,
+            media_id=_safe_str(data.get("id")),
+            title=title,
+            extractor=extractor,
+            extractor_key=extractor_key,
+            uploader=uploader,
+            channel=channel,
+            duration=_safe_float(data.get("duration")),
+            thumbnail_url=thumbnail,
+            description=_safe_str(data.get("description")),
+            upload_date=_format_date(data.get("upload_date")),
+            view_count=_safe_int(data.get("view_count")),
+            like_count=_safe_int(data.get("like_count")),
+            is_playlist=is_playlist,
+            playlist_count=count,
+            formats=formats,
+            subtitle_languages=tuple(str(k) for k in subtitles.keys()) if isinstance(subtitles, dict) else (),
+            automatic_caption_languages=tuple(str(k) for k in automatic.keys()) if isinstance(automatic, dict) else (),
+            entries=tuple(entries),
+            live_status=_safe_str(data.get("live_status")),
+            age_limit=_safe_int(data.get("age_limit")),
+            availability=_safe_str(data.get("availability")),
+            webpage_domain=_safe_str(data.get("webpage_url_domain")),
+            raw=dict(data),
+        )
+
+
+class MetadataExtractor(QObject):
+    """Runs metadata inspections concurrently and reports results by request id."""
+
+    started = Signal(str, str)                 # request_id, url
+    finished = Signal(str, object)             # request_id, MediaMetadata
+    failed = Signal(str, object)               # request_id, ErrorInfo
+
+    def __init__(self, process_manager: ProcessManager, ytdlp: YtDlpManager, parent: QObject | None = None) -> None:
+        super().__init__(parent)
+        self._pm = process_manager
+        self._ytdlp = ytdlp
+        self._requests: dict[str, str] = {}     # request_id -> process key
+
+    def extract(self, url: str, context: BuildContext, *, timeout_ms: int = 120_000) -> str | None:
+        """Start metadata inspection. Returns a request id, or emits failed."""
+
+        request_id = uuid.uuid4().hex
+        try:
+            program = self._ytdlp.program()
+        except Exception as exc:
+            self.failed.emit(request_id, classify_error(str(exc)))
+            return None
+        key = f"metadata:{request_id}"
+        args = build_metadata_args(url, context, program=program)
+        stdout_lines: list[str] = []
+        stderr_lines: list[str] = []
+        state = {"chars": 0, "aborted": False}
+        try:
+            proc = self._pm.start(key, program, args, timeout_ms=timeout_ms)
+        except Exception as exc:
+            error = ErrorInfo(
+                code="engine_start_failed", title="Could not start yt-dlp",
+                message="Metadata inspection could not start.",
+                hint="Check the yt-dlp executable in Settings → Dependencies.", retryable=False,
+                detail=redact_text(str(exc)),
+            )
+            logger.warning("Metadata process failed to start: %s", exc)
+            self.failed.emit(request_id, error)
+            return None
+        self._requests[request_id] = key
+        logger.info("Metadata inspection started", extra={"event": "metadata.start", "task_id": request_id, "url": url})
+        self.started.emit(request_id, url)
+
+        def on_line(stream: str, line: str) -> None:
+            if state["aborted"]:
+                return
+            state["chars"] += len(line) + 1
+            if stream == "stdout":
+                stdout_lines.append(line)
+            else:
+                stderr_lines.append(line)
+            if state["chars"] > _MAX_METADATA_BYTES:
+                state["aborted"] = True
+                self._pm.terminate(key, grace_ms=1000)
+
+        def on_finished(code: int, status: str) -> None:
+            self._requests.pop(request_id, None)
+            timed_out = bool(proc.timed_out)
+            if state["aborted"]:
+                self.failed.emit(
+                    request_id,
+                    ErrorInfo(
+                        code="metadata_too_large", title="Metadata response too large",
+                        message="yt-dlp returned more metadata than the application can safely inspect.",
+                        hint="Try a more specific URL, or use CLI Console with custom arguments.", retryable=False,
+                        detail="Response exceeded the 64 MiB safety limit.",
+                    ),
+                )
+                return
+            stdout_text = "\n".join(stdout_lines)
+            stderr_text = "\n".join(stderr_lines)
+            if code != 0 or timed_out:
+                error = classify_error(
+                    extract_error_line(stderr_lines) or stderr_text or stdout_text,
+                    exit_code=code, timed_out=timed_out,
+                )
+                logger.warning("Metadata inspection failed: %s", error.code, extra={"task_id": request_id, "exit_code": code})
+                self.failed.emit(request_id, error)
+                return
+            try:
+                data = _load_json_output(stdout_text)
+                metadata = MediaMetadata.from_ytdlp(data, url)
+            except (ValueError, TypeError, json.JSONDecodeError) as exc:
+                logger.warning("Metadata JSON parse failed: %s", exc, extra={"task_id": request_id})
+                detail = (stderr_text or stdout_text)[-1500:]
+                self.failed.emit(
+                    request_id,
+                    ErrorInfo(
+                        code="metadata_parse", title="Could not read metadata",
+                        message="yt-dlp finished but its JSON output could not be parsed.",
+                        hint="Update yt-dlp or try the URL in CLI Console with --dump-single-json.",
+                        retryable=False, detail=redact_text(detail),
+                    ),
+                )
+                return
+            logger.info("Metadata inspection finished", extra={"event": "metadata.finished", "task_id": request_id})
+            self.finished.emit(request_id, metadata)
+
+        proc.line.connect(on_line)
+        proc.finished.connect(on_finished)
+        return request_id
+
+    def cancel(self, request_id: str) -> None:
+        key = self._requests.pop(request_id, None)
+        if key:
+            self._pm.terminate(key, grace_ms=1000)
+
+    def cancel_all(self) -> None:
+        for request_id in list(self._requests):
+            self.cancel(request_id)
+
+
+def _load_json_output(text: str) -> dict[str, Any]:
+    cleaned = text.strip()
+    if not cleaned:
+        raise ValueError("yt-dlp produced no metadata output.")
+    try:
+        data = json.loads(cleaned)
+    except json.JSONDecodeError:
+        start = cleaned.find("{")
+        end = cleaned.rfind("}")
+        if start < 0 or end <= start:
+            raise
+        data = json.loads(cleaned[start : end + 1])
+    if not isinstance(data, dict):
+        raise ValueError("Expected a JSON object from yt-dlp.")
+    return data
