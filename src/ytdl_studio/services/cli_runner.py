@@ -18,7 +18,6 @@ from ytdl_studio.core.exceptions import InvalidTaskStateError, ValidationError
 from ytdl_studio.engine.process_manager import ManagedProcess, ProcessManager
 from ytdl_studio.engine.yt_dlp_manager import YtDlpManager
 from ytdl_studio.utils.redaction import (
-    REDACTED_ARG,
     is_sensitive_flag,
     mask_secret_values,
     redact_args,
@@ -63,7 +62,10 @@ def sensitive_tokens(tokens: list[str] | tuple[str, ...]) -> list[str]:
 def is_preset_safe(tokens: list[str] | tuple[str, ...]) -> tuple[bool, str]:
     """CLI presets are stored in plaintext, so credentials cannot be saved."""
 
+    from ytdl_studio.utils.redaction import contains_credentials
     unsafe = sensitive_tokens(tokens)
+    if not unsafe and contains_credentials(tokens):
+        return False, "Remove credentials before saving this preset."
     if unsafe:
         unique = sorted(set(unsafe))
         return False, (
@@ -122,9 +124,7 @@ class CliRunner(QObject):
         tokens = parse_argument_string(raw)
         if not tokens:
             raise ValidationError("Enter a yt-dlp command or arguments to run.")
-        if tokens[0].lower() in {name.lower() for name in _EXECUTABLE_NAMES}:
-            tokens = tokens[1:]
-        elif tokens[0] == self._ytdlp.program():
+        if tokens[0].lower() in {name.lower() for name in _EXECUTABLE_NAMES} or tokens[0] == self._ytdlp.program():
             tokens = tokens[1:]
         if not tokens:
             raise ValidationError("Enter yt-dlp arguments after the executable name.")

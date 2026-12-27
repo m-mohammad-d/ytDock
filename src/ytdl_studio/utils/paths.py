@@ -75,7 +75,7 @@ class AppPaths:
     download_dir: Path
 
     @classmethod
-    def resolve(cls) -> "AppPaths":
+    def resolve(cls) -> AppPaths:
         return cls(
             data_dir=default_data_dir(),
             cache_dir=default_cache_dir(),
@@ -94,7 +94,7 @@ class AppPaths:
     def thumbnail_dir(self) -> Path:
         return self.cache_dir / "thumbnails"
 
-    def ensure(self) -> "AppPaths":
+    def ensure(self) -> AppPaths:
         for directory in (self.data_dir, self.cache_dir, self.log_dir, self.thumbnail_dir, self.download_dir):
             directory.mkdir(parents=True, exist_ok=True)
         return self

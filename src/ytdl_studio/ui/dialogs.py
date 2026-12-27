@@ -28,13 +28,22 @@ from ytdl_studio.ui.components.common import (
     IconButton,
     ThumbnailWidget,
     card,
-    hline,
     label,
     status_tone,
 )
-from ytdl_studio.ui.desktop import copy_to_clipboard, open_containing_folder, open_local_path
+from ytdl_studio.ui.desktop import (
+    copy_to_clipboard,
+    open_containing_folder,
+    open_local_path,
+)
 from ytdl_studio.ui.theme import ThemeManager
-from ytdl_studio.utils.formatting import format_bytes, format_duration, format_eta, format_speed, format_timestamp
+from ytdl_studio.utils.formatting import (
+    format_bytes,
+    format_duration,
+    format_eta,
+    format_speed,
+    format_timestamp,
+)
 
 
 def confirm(
@@ -310,7 +319,6 @@ class TaskDetailDialog(QDialog):
 
     def _refresh_progress(self, task: DownloadTask) -> None:
         status = task.status
-        indeterminate = status in {DownloadStatus.EXTRACTING, DownloadStatus.PROCESSING}
         if status == DownloadStatus.PENDING:
             self.progress_bar.setRange(0, 1000)
             self.progress_bar.setValue(0)
@@ -336,10 +344,8 @@ class TaskDetailDialog(QDialog):
                 parts.append("process suspended")
             self.progress_label.setText(" · ".join(parts) or status.label)
             if status == DownloadStatus.PROCESSING:
-                indeterminate = True
                 self.percent_label.setText("Processing")
             elif status == DownloadStatus.EXTRACTING:
-                indeterminate = True
                 self.percent_label.setText("Extracting")
         elif status == DownloadStatus.COMPLETED:
             self.progress_bar.setRange(0, 1000)

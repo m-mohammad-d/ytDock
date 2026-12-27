@@ -22,7 +22,7 @@ class RetryPolicy:
         return bool(self.enabled and retryable and retries_used < self.max_retries)
 
     @classmethod
-    def from_settings(cls, auto_retry: bool, max_retries: int, *, base_delay: float = 5.0, max_delay: float = 120.0) -> "RetryPolicy":
+    def from_settings(cls, auto_retry: bool, max_retries: int, *, base_delay: float = 5.0, max_delay: float = 120.0) -> RetryPolicy:
         return cls(
             enabled=bool(auto_retry),
             max_retries=max(0, int(max_retries)),

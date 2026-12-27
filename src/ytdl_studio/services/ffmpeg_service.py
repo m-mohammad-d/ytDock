@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import os
 import re
 import shutil
 import subprocess
@@ -14,6 +13,7 @@ from pathlib import Path
 from PySide6.QtCore import QObject, Signal
 
 from ytdl_studio.core.config import BUNDLED_FFMPEG_NAMES, BUNDLED_FFPROBE_NAMES
+from ytdl_studio.core.exceptions import YtdlStudioError
 from ytdl_studio.engine.process_manager import ProcessManager
 from ytdl_studio.engine.version_manager import is_executable_file
 
@@ -247,7 +247,7 @@ class FFmpegService(QObject):
         stderr: list[str] = []
         try:
             proc = self._pm.start(key, str(path), ["-version"], timeout_ms=5000)
-        except Exception as exc:
+        except (YtdlStudioError, OSError, RuntimeError, ValueError, TypeError) as exc:
             errors.append(f"Could not start FFmpeg at {path}: {exc}")
             self._try_ffmpeg(generation, index + 1)
             return
@@ -294,7 +294,7 @@ class FFmpegService(QObject):
         stdout: list[str] = []
         try:
             proc = self._pm.start(key, str(ffmpeg_path), ["-hide_banner", "-encoders"], timeout_ms=6000)
-        except Exception:
+        except (YtdlStudioError, OSError, RuntimeError, ValueError, TypeError):
             self._component_done(generation, key)
             return
 
@@ -316,7 +316,7 @@ class FFmpegService(QObject):
         stdout: list[str] = []
         try:
             proc = self._pm.start(key, str(ffprobe_path), ["-version"], timeout_ms=5000)
-        except Exception:
+        except (YtdlStudioError, OSError, RuntimeError, ValueError, TypeError):
             self._component_done(generation, key)
             return
 
@@ -387,7 +387,7 @@ def detect_ffmpeg_sync(configured_ffmpeg: str = "", configured_ffprobe: str = ""
         if not path.is_file() or not is_executable_file(path):
             errors.append(f"FFmpeg not found or not executable: {path}")
             continue
-        code, stdout, stderr = _run_sync([str(path), "-version"])
+        code, stdout, _stderr = _run_sync([str(path), "-version"])
         if code != 0 or not stdout:
             errors.append(f"{path} failed version check (exit {code})")
             continue

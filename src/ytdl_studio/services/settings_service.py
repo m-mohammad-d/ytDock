@@ -18,7 +18,11 @@ from ytdl_studio.core.config import (
 )
 from ytdl_studio.core.exceptions import ValidationError
 from ytdl_studio.database.repositories.settings import SettingsRepository
-from ytdl_studio.engine.options import MEMORY_ONLY_KEYS, SPECS_BY_KEY, clean_advanced_values
+from ytdl_studio.engine.options import (
+    MEMORY_ONLY_KEYS,
+    SPECS_BY_KEY,
+    clean_advanced_values,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -30,10 +34,17 @@ def build_default_settings(default_download_dir: Path) -> dict[str, Any]:
         "download.directory": str(default_download_dir),
         "download.temp_directory": "",
         "download.max_concurrent": 3,
+        "download.kind": "Video",
+        "download.quality": "Best available",
+        "download.ask": False,
         "download.default_format": DEFAULT_FORMAT,
         "download.output_template": DEFAULT_OUTPUT_TEMPLATE,
         "download.audio_format": DEFAULT_AUDIO_FORMAT,
         "download.audio_quality": DEFAULT_AUDIO_QUALITY,
+        "download.frame_rate": "",
+        "download.video_codec": "",
+        "download.audio_codec": "",
+        "download.container": "",
         "download.subtitle_languages": "en",
         "download.auto_retry": True,
         "download.max_retries": 3,
@@ -223,6 +234,11 @@ class SettingsService(QObject):
                 return result
             if isinstance(fallback, str):
                 result = "" if value is None else str(value)
+                if key == "advanced.extra_args":
+                    from ytdl_studio.utils.redaction import contains_credentials
+                    from ytdl_studio.utils.validation import parse_argument_string
+                    if contains_credentials(parse_argument_string(result)):
+                        raise ValidationError("Use session authentication instead of saving credentials in arguments.")
                 if key == "logging.level" and result.upper() not in {"DEBUG", "INFO", "WARNING", "ERROR"}:
                     raise ValidationError("Logging level must be DEBUG, INFO, WARNING, or ERROR.")
                 if key == "ui.theme" and result not in {"dark", "light", "system"}:

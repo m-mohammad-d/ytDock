@@ -23,7 +23,12 @@ from ytdl_studio.ui.components.common import (
     label,
 )
 from ytdl_studio.ui.theme import ThemeManager
-from ytdl_studio.utils.formatting import format_bytes, format_speed, format_timestamp, truncate
+from ytdl_studio.utils.formatting import (
+    format_bytes,
+    format_speed,
+    format_timestamp,
+    truncate,
+)
 
 
 class QueueRow(QFrame):

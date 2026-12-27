@@ -61,6 +61,7 @@ def is_valid_url(value: str) -> bool:
 def _valid_http_url(candidate: str) -> bool:
     try:
         parts = urlsplit(candidate)
+        _ = parts.port
     except ValueError:
         return False
     return parts.scheme.lower() in _HTTP_SCHEMES and bool(parts.hostname)
@@ -74,6 +75,7 @@ def normalize_url(value: str) -> str:
         return candidate.lower() if _PSEUDO_SCHEME_RE.match(candidate) else candidate
     try:
         parts = urlsplit(candidate)
+        _ = parts.port
     except ValueError:
         return candidate
     scheme = parts.scheme.lower()

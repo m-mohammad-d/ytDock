@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import shutil
-from datetime import date, datetime, timezone
+from datetime import UTC, date, datetime
 from pathlib import Path
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QFrame,
@@ -20,7 +20,11 @@ from PySide6.QtWidgets import (
 )
 
 from ytdl_studio.core.application import ApplicationContext
-from ytdl_studio.downloads.models import ActivityPoint, DownloadStatus, DownloadTask, QueueSummary
+from ytdl_studio.downloads.models import (
+    ActivityPoint,
+    DownloadTask,
+    QueueSummary,
+)
 from ytdl_studio.ui.components.common import (
     Badge,
     EmptyState,
@@ -33,7 +37,12 @@ from ytdl_studio.ui.components.common import (
     status_tone,
 )
 from ytdl_studio.ui.theme import ThemeManager
-from ytdl_studio.utils.formatting import format_bytes, format_speed, format_timestamp, truncate
+from ytdl_studio.utils.formatting import (
+    format_bytes,
+    format_speed,
+    format_timestamp,
+    truncate,
+)
 
 
 class ActivityChart(QWidget):
@@ -55,7 +64,7 @@ class ActivityChart(QWidget):
         self._points = list(points)
         self.update()
 
-    def paintEvent(self, event) -> None:  # noqa: N802
+    def paintEvent(self, event) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         p = self._theme.palette
@@ -82,7 +91,7 @@ class ActivityChart(QWidget):
             painter.setPen(QPen(QColor(p["text_faint"])))
             painter.drawText(QRectF(0, y - 8, left - 8, 16), int(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter), str(value))
 
-        today_iso = datetime.now(timezone.utc).date().isoformat()
+        today_iso = datetime.now(UTC).date().isoformat()
         group = plot.width() / max(1, len(points))
         bar_w = max(4.0, min(9.0, group * 0.24))
         gap = max(2.0, bar_w * 0.35)

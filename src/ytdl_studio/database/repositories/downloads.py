@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import json
-from datetime import datetime, timedelta, timezone
-from typing import Any
+from datetime import UTC, datetime, timedelta
 
 from sqlalchemy import func, or_, select
-from sqlalchemy.orm import Session
 
 from ytdl_studio.database.database import Database
 from ytdl_studio.database.models import DownloadRecord
@@ -90,7 +88,7 @@ def _apply_task(record: DownloadRecord, task: DownloadTask) -> None:
     record.total_items = task.total_items
     record.error = task.error
     record.error_code = task.error_code
-    record.created_at = to_storage_datetime(task.created_at) or datetime.now(timezone.utc).replace(tzinfo=None)
+    record.created_at = to_storage_datetime(task.created_at) or datetime.now(UTC).replace(tzinfo=None)
     record.started_at = to_storage_datetime(task.started_at)
     record.completed_at = to_storage_datetime(task.completed_at)
     record.queue_position = task.queue_position
@@ -115,7 +113,7 @@ class DownloadRepository:
                 id=task.id,
                 url=task.url,
                 normalized_url=_normalize(task.url),
-                created_at=to_storage_datetime(task.created_at) or datetime.now(timezone.utc).replace(tzinfo=None),
+                created_at=to_storage_datetime(task.created_at) or datetime.now(UTC).replace(tzinfo=None),
             )
             _apply_task(record, task)
             session.add(record)
@@ -277,11 +275,11 @@ class DownloadRepository:
     def activity(self, *, days: int = 14, now: datetime | None = None) -> list[ActivityPoint]:
         """Daily counts of completed/failed downloads and completed bytes."""
 
-        now = now or datetime.now(timezone.utc)
+        now = now or datetime.now(UTC)
         if now.tzinfo is None:
-            now = now.replace(tzinfo=timezone.utc)
+            now = now.replace(tzinfo=UTC)
         start_date = (now - timedelta(days=days - 1)).date()
-        cutoff = datetime(start_date.year, start_date.month, start_date.day, tzinfo=timezone.utc)
+        cutoff = datetime(start_date.year, start_date.month, start_date.day, tzinfo=UTC)
         buckets: dict[str, dict[str, int]] = {}
         for offset in range(days):
             day = (start_date + timedelta(days=offset)).isoformat()
@@ -301,7 +299,7 @@ class DownloadRepository:
                 stamp = from_storage_datetime(record.completed_at or record.created_at)
                 if stamp is None:
                     continue
-                day = stamp.astimezone(timezone.utc).date().isoformat()
+                day = stamp.astimezone(UTC).date().isoformat()
                 if day in buckets:
                     buckets[day]["completed"] += 1
                     buckets[day]["bytes"] += int(record.downloaded_bytes or 0)
@@ -309,7 +307,7 @@ class DownloadRepository:
                 stamp = from_storage_datetime(record.created_at)
                 if stamp is None:
                     continue
-                day = stamp.astimezone(timezone.utc).date().isoformat()
+                day = stamp.astimezone(UTC).date().isoformat()
                 if day in buckets:
                     buckets[day]["failed"] += 1
         return [

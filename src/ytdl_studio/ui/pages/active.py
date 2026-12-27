@@ -26,7 +26,12 @@ from ytdl_studio.ui.components.common import (
     status_tone,
 )
 from ytdl_studio.ui.theme import ThemeManager
-from ytdl_studio.utils.formatting import format_bytes, format_eta, format_speed, truncate
+from ytdl_studio.utils.formatting import (
+    format_bytes,
+    format_eta,
+    format_speed,
+    truncate,
+)
 
 
 class ActiveRow(QFrame):

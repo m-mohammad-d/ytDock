@@ -9,7 +9,6 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor, QFont, QTextCharFormat, QTextCursor
 from PySide6.QtWidgets import (
     QComboBox,
-    QFrame,
     QGridLayout,
     QHBoxLayout,
     QInputDialog,
@@ -21,7 +20,11 @@ from PySide6.QtWidgets import (
 
 from ytdl_studio.core.application import ApplicationContext
 from ytdl_studio.core.exceptions import InvalidTaskStateError, ValidationError
-from ytdl_studio.services.cli_runner import PreparedCliCommand, is_preset_safe, sensitive_tokens
+from ytdl_studio.services.cli_runner import (
+    PreparedCliCommand,
+    is_preset_safe,
+    sensitive_tokens,
+)
 from ytdl_studio.ui.components.common import (
     Badge,
     IconButton,
@@ -463,6 +466,9 @@ class CliConsolePage(QWidget):
             return
         self._last_exit_code = None
         try:
+            from ytdl_studio.ui.dialogs import confirm
+            if not confirm(self, "Run custom yt-dlp arguments?", "Custom options can run local commands or overwrite files. Only run arguments you trust.",confirm_text="Run"):
+                return
             self._app.cli_runner.run(text)
         except (ValidationError, InvalidTaskStateError) as exc:
             message = exc.message if isinstance(exc, ValidationError) else str(exc)
@@ -530,7 +536,7 @@ class CliConsolePage(QWidget):
         color_key, bold, italic = _KIND_COLORS.get(kind, _KIND_COLORS["stdout"])
         fmt = QTextCharFormat()
         fmt.setForeground(QColor(self._theme.color(color_key)))
-        fmt.setFontFamily(self._theme.mono_family)
+        fmt.setFontFamilies([self._theme.mono_family])
         if bold:
             fmt.setFontWeight(QFont.Weight.DemiBold)
         if italic:

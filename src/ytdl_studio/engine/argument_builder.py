@@ -10,12 +10,19 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from pathlib import PureWindowsPath
 from typing import Any
 
 from ytdl_studio.core.config import DEFAULT_FORMAT, DEFAULT_OUTPUT_TEMPLATE
+from ytdl_studio.core.exceptions import ValidationError
+from ytdl_studio.downloads.format_selector import ytdlp_audio_quality
 from ytdl_studio.downloads.models import DownloadOptions
 from ytdl_studio.engine.options import build_advanced_args, clean_advanced_values
-from ytdl_studio.engine.progress_parser import FILE_TEMPLATE, ITEM_TEMPLATE, PROGRESS_TEMPLATE
+from ytdl_studio.engine.progress_parser import (
+    FILE_TEMPLATE,
+    ITEM_TEMPLATE,
+    PROGRESS_TEMPLATE,
+)
 from ytdl_studio.utils.redaction import redact_args, redact_text
 
 # Categories that can influence metadata extraction (authentication, network,
@@ -40,6 +47,9 @@ class BuildContext:
     global_extra_args: tuple[str, ...] = ()
     progress_delta: str = ""
     verbose: bool = False
+    # Automatically detected yt-dlp --js-runtimes values. Ignored when the
+    # user configured ``advanced_values["js_runtimes"]`` explicitly.
+    auto_js_runtimes: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -54,7 +64,7 @@ class BuiltCommand:
 
     @property
     def args(self) -> list[str]:
-        return [*self.managed_args, *self.advanced_args, *self.user_args]
+        return [*self.managed_args, *self.advanced_args, *self.user_args] + ([self.url] if self.url else [])
 
     @property
     def argv(self) -> list[str]:
@@ -64,6 +74,36 @@ class BuiltCommand:
         from ytdl_studio.utils.redaction import format_command
 
         return format_command(self.args, executable=self.program)
+
+
+def _has_explicit_js_runtimes(values: Mapping[str, Any]) -> bool:
+    raw = values.get("js_runtimes")
+    if isinstance(raw, str):
+        return bool(raw.strip())
+    if isinstance(raw, (list, tuple)):
+        return any(str(item).strip() for item in raw)
+    return bool(raw)
+
+
+def _advanced_args_for(
+    context: BuildContext,
+    *,
+    categories: set[str] | None = None,
+    clean: bool = False,
+) -> list[str]:
+    values = dict(context.advanced_values)
+    prepared = clean_advanced_values(values) if clean else values
+    args = build_advanced_args(prepared, categories=categories)
+    if (
+        context.auto_js_runtimes
+        and (categories is None or "Extractor Configuration" in categories)
+        and not _has_explicit_js_runtimes(values)
+    ):
+        for runtime in context.auto_js_runtimes:
+            token = str(runtime).strip()
+            if token:
+                args.extend(["--js-runtimes", token])
+    return args
 
 
 def effective_output_dir(options: DownloadOptions, context: BuildContext) -> str:
@@ -77,10 +117,13 @@ def effective_output_template(options: DownloadOptions, context: BuildContext) -
 def effective_format(options: DownloadOptions, context: BuildContext) -> str:
     if options.raw_cli:
         return ""
-    if options.format_selector.strip():
-        return options.format_selector.strip()
+    selector = options.format_selector.strip()
+    if options.audio_only and selector in {"", DEFAULT_FORMAT, "bestvideo*+bestaudio/best"}:
+        return "ba/b"
+    if selector:
+        return selector
     if options.audio_only:
-        return "bestaudio/best"
+        return "ba/b"
     return context.default_format
 
 
@@ -113,6 +156,9 @@ def build_managed_download_args(options: DownloadOptions, context: BuildContext)
         args.extend(["-P", output_dir])
     template = effective_output_template(options, context)
     if template:
+        path = PureWindowsPath(template)
+        if path.anchor or ".." in path.parts or "\x00" in template or template.startswith("~"):
+            raise ValidationError("Use a relative file name template inside the download folder.")
         args.extend(["-o", template])
     if context.temp_directory.strip():
         args.extend(["--paths", f"temp:{context.temp_directory.strip()}"])
@@ -138,7 +184,7 @@ def build_managed_download_args(options: DownloadOptions, context: BuildContext)
         if audio_format and audio_format != "best":
             args.extend(["--audio-format", audio_format])
         if options.audio_quality.strip() != "":
-            args.extend(["--audio-quality", options.audio_quality.strip()])
+            args.extend(["--audio-quality", ytdlp_audio_quality(options.audio_quality)])
 
     if options.embed_thumbnail:
         args.append("--embed-thumbnail")
@@ -214,7 +260,7 @@ def build_command(
         )
 
     managed = build_managed_download_args(options, context)
-    advanced = build_advanced_args(dict(context.advanced_values))
+    advanced = _advanced_args_for(context)
     global_extra = tuple(str(token) for token in context.global_extra_args)
     user = tuple(options.extra_args)
     return BuiltCommand(
@@ -234,10 +280,7 @@ def build_download_argv(
     program: str = "yt-dlp",
 ) -> list[str]:
     command = build_command(url, options, context, program=program)
-    if options.raw_cli:
-        # Raw CLI tasks carry their complete argv (including target URL).
-        return list(command.user_args)
-    return [*command.managed_args, *command.advanced_args, *command.user_args, url]
+    return command.args
 
 
 def build_metadata_args(
@@ -257,8 +300,9 @@ def build_metadata_args(
         "--skip-download",
         "--color", "never",
     ])
-    advanced = clean_advanced_values(dict(context.advanced_values))
-    args.extend(build_advanced_args(advanced, categories=set(METADATA_ADVANCED_CATEGORIES)))
+    args.extend(
+        _advanced_args_for(context, categories=set(METADATA_ADVANCED_CATEGORIES), clean=True)
+    )
     args.append(url)
     return args
 

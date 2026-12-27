@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from sqlalchemy import create_engine, event, text
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import URL, Engine
 from sqlalchemy.orm import Session, sessionmaker
 
 from ytdl_studio.core.exceptions import DatabaseError
@@ -21,12 +21,12 @@ class Database:
 
     def __init__(self, path: Path | str, *, echo: bool = False) -> None:
         self.path = Path(path) if str(path) != ":memory:" else None
-        if path == ":memory:":
+        if self.path is None:
             url = "sqlite+pysqlite:///:memory:"
         else:
             assert self.path is not None
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            url = f"sqlite+pysqlite:///{self.path}"
+            url = URL.create("sqlite+pysqlite", database=str(self.path))
         self.engine: Engine = create_engine(
             url,
             echo=echo,
@@ -52,9 +52,16 @@ class Database:
 
     def _initialise_schema(self) -> None:
         try:
-            Base.metadata.create_all(self.engine)
             with self.engine.begin() as connection:
-                connection.execute(text(f"PRAGMA user_version = {SCHEMA_VERSION}"))
+                current = connection.execute(text("PRAGMA user_version")).scalar_one()
+                if current > SCHEMA_VERSION:
+                    raise DatabaseError("This database requires a newer version of YTDL Studio.")
+                Base.metadata.create_all(connection)
+                if current < SCHEMA_VERSION:
+                    connection.execute(text(f"PRAGMA user_version = {SCHEMA_VERSION}"))
+        except DatabaseError:
+            self.engine.dispose()
+            raise
         except Exception as exc:  # pragma: no cover - surfaced as domain error
             raise DatabaseError(f"Could not initialise database: {exc}") from exc
 

@@ -17,7 +17,7 @@ import time
 from collections.abc import Sequence
 from typing import Any
 
-from PySide6.QtCore import QObject, QProcess, QTimer, Signal
+from PySide6.QtCore import QCoreApplication, QObject, QProcess, QTimer, Signal
 
 from ytdl_studio.core.exceptions import ProcessStartError
 from ytdl_studio.utils.redaction import redact_text
@@ -79,11 +79,11 @@ class ManagedProcess(QObject):
             process.setWorkingDirectory(working_directory)
         if _IS_POSIX:
             # Put yt-dlp and its ffmpeg children in a dedicated process group.
-            try:
-                process.setChildProcessModifier(self._make_process_group_leader)
-            except (AttributeError, RuntimeError):  # pragma: no cover - older Qt
-                pass
+            process.setUnixProcessParameters(QProcess.UnixProcessFlag.CreateNewSession)
 
+        self._kill_timer = QTimer(self)
+        self._kill_timer.setSingleShot(True)
+        self._kill_timer.timeout.connect(self.kill)
         process.started.connect(self.started.emit)
         process.readyReadStandardOutput.connect(self._read_stdout)
         process.readyReadStandardError.connect(self._read_stderr)
@@ -96,10 +96,6 @@ class ManagedProcess(QObject):
             self._timeout_timer.setSingleShot(True)
             self._timeout_timer.setInterval(timeout_ms)
             self._timeout_timer.timeout.connect(self._on_timeout)
-
-    @staticmethod
-    def _make_process_group_leader() -> None:  # pragma: no cover - runs in forked child
-        os.setsid()
 
     # ------------------------------------------------------------------ control
     def start(self) -> None:
@@ -156,8 +152,7 @@ class ManagedProcess(QObject):
             return
         self.termination_requested = True
         self._signal_terminate()
-        key = self.key
-        QTimer.singleShot(grace_ms, lambda: self._delayed_kill(key))
+        self._kill_timer.start(grace_ms)
 
     def kill(self) -> None:
         if not self.is_running():
@@ -189,15 +184,6 @@ class ManagedProcess(QObject):
         self._process.kill()
         if _IS_WINDOWS and pid > 0:
             _kill_windows_tree(pid)
-
-    def _delayed_kill(self, key: str) -> None:
-        # The QObject may have been deleted by the manager already.
-        try:
-            if self.is_running():
-                logger.warning("Process did not exit after terminate; killing", extra={"task_id": key})
-                self._signal_kill()
-        except RuntimeError:  # wrapped C++ object deleted
-            return
 
     def _on_timeout(self) -> None:
         if self.is_running():
@@ -273,6 +259,7 @@ class ManagedProcess(QObject):
         if self._finished:
             return
         self._finished = True
+        self._kill_timer.stop()
         if self._timeout_timer is not None:
             self._timeout_timer.stop()
         self._read_stdout()
@@ -354,12 +341,15 @@ class ProcessManager(QObject):
         return process
 
     def _on_finished(self, key: str, code: int, status: str) -> None:
-        self.process_finished.emit(key, code, status)
         self._discard(key)
+        self.process_finished.emit(key, code, status)
 
     def _discard(self, key: str) -> None:
         process = self._processes.pop(key, None)
         if process is not None:
+            # Keep the wrapper alive through all finished slots, even if a
+            # listener releases the manager before deferred deletion runs.
+            process.setParent(QCoreApplication.instance())
             process.deleteLater()
 
     def get(self, key: str) -> ManagedProcess | None:
@@ -416,8 +406,7 @@ class ProcessManager(QObject):
                 proc._process.waitForFinished(500)
         for proc in list(self._processes.values()):
             proc._finished = True
-            proc.deleteLater()
-        self._processes.clear()
+            self._discard(proc.key)
 
     def shutdown(self, *, grace_ms: int = 2000) -> None:
         self.terminate_all(grace_ms=grace_ms)

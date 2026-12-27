@@ -4,8 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from PySide6.QtCore import QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPixmap
+from PySide6.QtCore import QRectF, QSize, Qt, QTimer
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -120,6 +120,54 @@ class IconButton(QPushButton):
         self.setIconSize(QSize(self._icon_size, self._icon_size))
 
 
+class CollapsibleSection(QWidget):
+    """A compact disclosure header with a hidden body by default."""
+
+    def __init__(
+        self,
+        title: str,
+        theme: ThemeManager,
+        *,
+        subtitle: str = "",
+        expanded: bool = False,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+        self.header = IconButton(title, "chevron_right", theme, color_key="text_muted", variant="collapse")
+        self.header.setCheckable(True)
+        self.header.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.header.setToolTip("Show or hide advanced format options")
+        self.header.toggled.connect(self.set_expanded)
+        layout.addWidget(self.header)
+        self.body = QWidget()
+        self.body_layout = QVBoxLayout(self.body)
+        self.body_layout.setContentsMargins(2, 2, 2, 0)
+        self.body_layout.setSpacing(8)
+        if subtitle:
+            self.body_layout.addWidget(label(subtitle, "faint", wrap=True))
+        layout.addWidget(self.body)
+        self.set_expanded(expanded)
+
+    @property
+    def is_expanded(self) -> bool:
+        return self.header.isChecked()
+
+    def set_expanded(self, expanded: bool) -> None:
+        expanded = bool(expanded)
+        if self.header.isChecked() != expanded:
+            self.header.blockSignals(True)
+            self.header.setChecked(expanded)
+            self.header.blockSignals(False)
+        self.body.setVisible(expanded)
+        self.header.set_icon(
+            "chevron_down" if expanded else "chevron_right",
+            "accent" if expanded else "text_muted",
+        )
+
+
 class Badge(QLabel):
     def __init__(self, text: str = "", tone: str = "muted", parent: QWidget | None = None) -> None:
         super().__init__(text, parent)
@@ -174,7 +222,7 @@ class IconTile(QFrame):
             self._tile_key = tile_key
         self.update()
 
-    def paintEvent(self, event) -> None:  # noqa: N802 - Qt naming
+    def paintEvent(self, event) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         path = QPainterPath()
@@ -287,7 +335,7 @@ class SearchInput(QLineEdit):
         self._icon.adjustSize()
         self._icon.move(10, max(0, (self.height() - self._icon.height()) // 2))
 
-    def resizeEvent(self, event) -> None:  # noqa: N802
+    def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self._icon.move(10, max(0, (self.height() - self._icon.height()) // 2))
 
@@ -349,7 +397,7 @@ class ThumbnailWidget(QWidget):
         if key == self._cache_key:
             self._load(path)
 
-    def paintEvent(self, event) -> None:  # noqa: N802
+    def paintEvent(self, event) -> None:
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)

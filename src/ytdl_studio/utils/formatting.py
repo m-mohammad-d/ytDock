@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 
-def format_bytes(value: float | int | None, *, unknown: str = "—") -> str:
+def format_bytes(value: float | None, *, unknown: str = "—") -> str:
     if value is None or value < 0:
         return unknown
     size = float(value)
@@ -24,7 +24,7 @@ def format_speed(bytes_per_second: float | None) -> str:
     return f"{format_bytes(bytes_per_second)}/s"
 
 
-def format_duration(seconds: float | int | None) -> str:
+def format_duration(seconds: float | None) -> str:
     if seconds is None or seconds < 0:
         return "—"
     total = int(seconds)
@@ -35,7 +35,7 @@ def format_duration(seconds: float | int | None) -> str:
     return f"{minutes}:{secs:02d}"
 
 
-def format_eta(seconds: float | int | None) -> str:
+def format_eta(seconds: float | None) -> str:
     if seconds is None or seconds < 0:
         return "—"
     total = int(seconds)
@@ -64,14 +64,14 @@ def format_timestamp(value: datetime | None, *, fmt: str = "%b %d, %Y %H:%M") ->
     if value is None:
         return "—"
     if value.tzinfo is None:
-        value = value.replace(tzinfo=timezone.utc)
+        value = value.replace(tzinfo=UTC)
     return value.astimezone().strftime(fmt)
 
 
 def utcnow() -> datetime:
     """Timezone-aware UTC timestamp. SQLite stores naive UTC; see normalise."""
 
-    return datetime.now(timezone.utc)
+    return datetime.now(UTC)
 
 
 def to_storage_datetime(value: datetime | None) -> datetime | None:
@@ -80,7 +80,7 @@ def to_storage_datetime(value: datetime | None) -> datetime | None:
     if value is None:
         return None
     if value.tzinfo is not None:
-        return value.astimezone(timezone.utc).replace(tzinfo=None)
+        return value.astimezone(UTC).replace(tzinfo=None)
     return value
 
 
@@ -88,8 +88,8 @@ def from_storage_datetime(value: datetime | None) -> datetime | None:
     if value is None:
         return None
     if value.tzinfo is None:
-        return value.replace(tzinfo=timezone.utc)
-    return value.astimezone(timezone.utc)
+        return value.replace(tzinfo=UTC)
+    return value.astimezone(UTC)
 
 
 def parse_iso_datetime(value: str | None) -> datetime | None:
@@ -100,7 +100,7 @@ def parse_iso_datetime(value: str | None) -> datetime | None:
     except ValueError:
         return None
     if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=timezone.utc)
+        parsed = parsed.replace(tzinfo=UTC)
     return parsed
 
 

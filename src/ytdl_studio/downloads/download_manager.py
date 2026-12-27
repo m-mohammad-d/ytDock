@@ -13,7 +13,7 @@ import uuid
 from collections import OrderedDict, deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +21,11 @@ from PySide6.QtCore import QObject, QTimer
 
 from ytdl_studio.core.config import DEFAULT_FORMAT, DEFAULT_OUTPUT_TEMPLATE
 from ytdl_studio.core.events import EventBus
-from ytdl_studio.core.exceptions import InvalidTaskStateError, ValidationError, YtdlStudioError
+from ytdl_studio.core.exceptions import (
+    InvalidTaskStateError,
+    ValidationError,
+    YtdlStudioError,
+)
 from ytdl_studio.database.repositories.downloads import DownloadRepository
 from ytdl_studio.downloads.models import (
     DownloadOptions,
@@ -36,16 +40,16 @@ from ytdl_studio.engine.argument_builder import (
     BuildContext,
     BuiltCommand,
     build_command,
-    build_download_argv,
-    effective_output_dir,
 )
-from ytdl_studio.engine.error_classifier import ErrorInfo, classify_error, clean_diagnostic, extract_error_line
+from ytdl_studio.engine.error_classifier import (
+    ErrorInfo,
+    classify_error,
+    clean_diagnostic,
+)
+from ytdl_studio.engine.js_runtime import js_runtime_arguments
 from ytdl_studio.engine.metadata_extractor import MediaMetadata
 from ytdl_studio.engine.process_manager import ManagedProcess, ProcessManager
 from ytdl_studio.engine.progress_parser import (
-    FILE_PREFIX,
-    ITEM_PREFIX,
-    PROGRESS_PREFIX,
     ProgressParser,
     ProgressUpdate,
     overall_progress,
@@ -55,7 +59,7 @@ from ytdl_studio.services.cookie_service import CookieService
 from ytdl_studio.services.ffmpeg_service import FFmpegService
 from ytdl_studio.services.settings_service import SettingsService
 from ytdl_studio.utils.formatting import utcnow
-from ytdl_studio.utils.redaction import redact_text
+from ytdl_studio.utils.redaction import contains_credentials, redact_text
 from ytdl_studio.utils.validation import (
     is_valid_url,
     normalize_url,
@@ -133,7 +137,7 @@ class DownloadManager(QObject):
         self._tasks = {task.id: task for task in records}
         pending = sorted(
             (task for task in records if task.status == DownloadStatus.PENDING),
-            key=lambda t: (t.queue_position, t.created_at or datetime.min.replace(tzinfo=timezone.utc)),
+            key=lambda t: (t.queue_position, t.created_at or datetime.min.replace(tzinfo=UTC)),
         )
         recovered: list[DownloadTask] = []
         for task in records:
@@ -154,7 +158,7 @@ class DownloadManager(QObject):
                 )
                 self._tasks[task.id] = reset
                 recovered.append(reset)
-        recovered.sort(key=lambda t: t.started_at or t.created_at or datetime.min.replace(tzinfo=timezone.utc))
+        recovered.sort(key=lambda t: t.started_at or t.created_at or datetime.min.replace(tzinfo=UTC))
         recovered_ids = [t.id for t in recovered]
         pending_ids = [t.id for t in pending if t.id not in set(recovered_ids)]
         self._queue.load([*recovered_ids, *pending_ids])
@@ -182,9 +186,18 @@ class DownloadManager(QObject):
         advanced = self._settings.get_advanced_values()
         ffmpeg_path = self._ffmpeg.info.program if self._ffmpeg.info.available else ""
         progress_delta = ""
+        auto_js_runtimes: tuple[str, ...] = ()
         catalog = self._ytdlp.help_catalog
         if catalog.loaded and catalog.option_for_flag("--progress-delta") is not None:
             progress_delta = "0.5"
+        if (
+            catalog.loaded
+            and catalog.option_for_flag("--js-runtimes") is not None
+            and not advanced.get("js_runtimes")
+        ):
+            # Recent yt-dlp versions only enable Deno by default; pass any
+            # detected runtime (usually Node.js) so YouTube formats resolve.
+            auto_js_runtimes = js_runtime_arguments()
         return BuildContext(
             default_output_dir=self._settings.get_str("download.directory"),
             default_output_template=self._settings.get_str("download.output_template") or DEFAULT_OUTPUT_TEMPLATE,
@@ -195,6 +208,7 @@ class DownloadManager(QObject):
             advanced_values=advanced,
             global_extra_args=extra_tokens,
             progress_delta=progress_delta,
+            auto_js_runtimes=auto_js_runtimes,
         )
 
     def build_context(self) -> BuildContext:
@@ -226,7 +240,7 @@ class DownloadManager(QObject):
     def all_tasks(self) -> list[DownloadTask]:
         return sorted(
             self._tasks.values(),
-            key=lambda t: t.created_at or datetime.min.replace(tzinfo=timezone.utc),
+            key=lambda t: t.created_at or datetime.min.replace(tzinfo=UTC),
             reverse=True,
         )
 
@@ -243,7 +257,7 @@ class DownloadManager(QObject):
                 continue
             if task.status.is_active or (include_paused and task.status == DownloadStatus.PAUSED):
                 tasks.append(task)
-        tasks.sort(key=lambda t: t.started_at or t.created_at or datetime.min.replace(tzinfo=timezone.utc))
+        tasks.sort(key=lambda t: t.started_at or t.created_at or datetime.min.replace(tzinfo=UTC))
         return tasks
 
     def history(self, filters: HistoryFilter | None = None) -> list[DownloadTask]:
@@ -306,6 +320,8 @@ class DownloadManager(QObject):
             raise ValidationError("Enter at least one URL to download.")
         metadata = metadata or {}
         seeds = seeds or {}
+        if contains_credentials((*raw_urls, *options.extra_args)):
+            raise ValidationError("Remove credentials from links and arguments. Use session authentication in Advanced Options.")
         resolved_dir = self._prepare_output_dir(options)
         normalized_options = replace(
             options,
@@ -474,7 +490,7 @@ class DownloadManager(QObject):
             if not os.access(output_dir, os.W_OK | os.X_OK):
                 raise ValidationError(f"The output directory is not writable: {output_dir}")
             command = build_command(task.url, task.options, context, program=program)
-            argv = build_download_argv(task.url, task.options, context, program=program)
+            argv = command.args
         except YtdlStudioError as exc:
             info = ErrorInfo(
                 code=getattr(exc, "code", "validation_error"),
@@ -530,7 +546,7 @@ class DownloadManager(QObject):
         logger.debug("Command: %s", runtime.preview)
         try:
             proc = self._pm.start(process_key, program, argv)
-        except Exception as exc:
+        except (YtdlStudioError, OSError, RuntimeError, ValueError, TypeError) as exc:
             info = ErrorInfo(
                 code="process_start_failed", title="Could not start yt-dlp",
                 message="The yt-dlp process could not be started.",
@@ -579,22 +595,14 @@ class DownloadManager(QObject):
             if not label:
                 continue
             value = advanced.get(key)
-            if key in {"recode_video", "remux_video", "parse_metadata"} and value:
+            if value and (key != "fixup" or value == "force"):
                 needs.append(label)
-            elif key in {"split_chapters", "remove_chapters", "force_keyframes_at_cuts", "use_postprocessor", "convert_thumbnails", "embed_chapters", "embed_info_json"} and value:
-                needs.append(label)
-            elif key == "sponsorblock_remove" and value:
-                needs.append(label)
-            elif key == "fixup" and str(value).strip() not in {"", "never"}:
-                needs.append(label)
-            elif key == "postprocessor_args" and value:
-                needs.append(label)
-        if options.audio_only and options.audio_format.strip().lower() not in {"", "best"}:
-            if self._ffmpeg.info.available and not self._ffmpeg.info.supports_audio_format(options.audio_format):
-                raise ValidationError(
-                    f"The installed FFmpeg build does not provide an encoder for {options.audio_format.upper()}. "
-                    "Choose another audio format or install a full FFmpeg build."
-                )
+        if (options.audio_only and options.audio_format.strip().lower() not in {"", "best"}
+                and self._ffmpeg.info.available and not self._ffmpeg.info.supports_audio_format(options.audio_format)):
+            raise ValidationError(
+                f"The installed FFmpeg build does not provide an encoder for {options.audio_format.upper()}. "
+                "Choose another audio format or install a full FFmpeg build."
+            )
         if needs and not self._ffmpeg.info.available:
             unique = list(dict.fromkeys(needs))
             raise YtdlStudioError(
@@ -866,7 +874,7 @@ class DownloadManager(QObject):
                 current_item=None,
                 started_at=None,
                 completed_at=None,
-                error=f"{info.title}: {info.message} Retrying in {max(1, int(round(delay)))}s ({retry_number}/{policy.max_retries}).",
+                error=f"{info.title}: {info.message} Retrying in {max(1, round(delay))}s ({retry_number}/{policy.max_retries}).",
                 error_code=info.code,
                 output_paths=(),
             )

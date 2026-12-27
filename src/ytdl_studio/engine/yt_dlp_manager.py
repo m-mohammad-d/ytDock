@@ -8,7 +8,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QObject, Signal
 
-from ytdl_studio.core.exceptions import EngineNotFoundError
+from ytdl_studio.core.exceptions import EngineNotFoundError, YtdlStudioError
 from ytdl_studio.engine.process_manager import ProcessManager
 from ytdl_studio.engine.version_manager import (
     HelpCatalog,
@@ -130,7 +130,7 @@ class YtDlpManager(QObject):
         stderr: list[str] = []
         try:
             proc = self._pm.start(key, str(path), ["--version"], timeout_ms=6000)
-        except Exception as exc:
+        except (YtdlStudioError, OSError, RuntimeError, ValueError, TypeError) as exc:
             errors.append(f"Could not start {path}: {exc}")
             self._try_candidate(generation, candidates, index + 1, errors)
             return
@@ -165,7 +165,7 @@ class YtDlpManager(QObject):
         stderr: list[str] = []
         try:
             proc = self._pm.start(key, str(info.path), ["--help"], timeout_ms=9000)
-        except Exception as exc:
+        except (YtdlStudioError, OSError, RuntimeError, ValueError, TypeError) as exc:
             self._finish_success(generation, replace(info, help_catalog=HelpCatalog(error=str(exc))))
             return
 
@@ -225,7 +225,7 @@ class YtDlpManager(QObject):
         args = ["-U"] if not target.strip() else ["--update-to", target.strip()]
         try:
             proc = self._pm.start(self._update_key, str(self._info.path), args, timeout_ms=180_000)
-        except Exception as exc:
+        except (YtdlStudioError, OSError, RuntimeError, ValueError, TypeError) as exc:
             logger.warning("Could not start yt-dlp update: %s", exc)
             return False
         output: list[str] = []

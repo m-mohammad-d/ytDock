@@ -28,6 +28,7 @@ SENSITIVE_FLAGS: frozenset[str] = frozenset({
     "--client-certificate-key",
     "--twofactor",
     "--username",
+    "-u",
     "--user",
     "--api-key",
     "--access-token",
@@ -62,15 +63,19 @@ _AUTH_HEADER_RE = re.compile(
     r"(?i)\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token)\s*:\s*[^\r\n]+"
 )
 _KEY_VALUE_RE = re.compile(
-    r"(?i)\b(password|passwd|token|secret|api[_-]?key|cookie|authorization)\b(\s*[=:]\s*)(\"[^\"]*\"|'[^']*'|\S+)"
+    r"(?i)\b(password|passwd|(?:access_|refresh_|auth_)?token|signature|sig|x-amz-signature|secret|api[_-]?key|cookie|authorization)\b(\s*[=:]\s*)(\"[^\"]*\"|'[^']*'|\S+)"
 )
 
 
 def _is_sensitive_flag(flag: str) -> bool:
+    if flag.strip() in {"-P", "-U"}:
+        return False
     name = flag.lower().strip()
     if name in _SAFE_NON_SECRET_FLAGS:
         return False
     if name in SENSITIVE_FLAGS:
+        return True
+    if flag.startswith(("-p", "-u")) and len(flag) > 2:
         return True
     if not name.startswith("-"):
         return False
@@ -93,6 +98,11 @@ def is_sensitive_argument_token(token: str) -> bool:
         return False
     flag = candidate.split("=", 1)[0]
     return is_sensitive_flag(flag)
+
+
+def contains_credentials(tokens: Sequence[str]) -> bool:
+    """Check user-provided arguments before saving a persistent job."""
+    return any(is_sensitive_argument_token(t) or redact_text(t) != t for t in tokens)
 
 
 def sensitive_value_flags() -> frozenset[str]:
@@ -138,6 +148,9 @@ def redact_args(args: Sequence[str], *, flags_to_mask: frozenset[str] | None = N
             hide_next = False
             continue
         if token.startswith("-"):
+            if token.startswith(("-p", "-u")) and len(token) > 2:
+                masked.append(token[:2] + REDACTED_ARG)
+                continue
             # Handle --flag=value form.
             if "=" in token:
                 flag, value = token.split("=", 1)

@@ -76,8 +76,8 @@ def _configure_qt_app(qt_app: QApplication, name: str = APP_NAME) -> None:
     qt_app.setApplicationVersion(APP_VERSION)
     try:
         qt_app.setDesktopFileName(APP_SLUG)
-    except Exception:  # pragma: no cover - platform dependent
-        pass
+    except (AttributeError, RuntimeError):
+        logger.debug("Desktop file name unavailable")
     icon_path = resource_path("icon.png")
     if icon_path.is_file():
         qt_app.setWindowIcon(QIcon(str(icon_path)))
@@ -111,7 +111,8 @@ def _install_exception_hook(window) -> None:
         if issubclass(exc_type, KeyboardInterrupt):
             sys.__excepthook__(exc_type, exc_value, exc_tb)
             return
-        text = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+        from ytdl_studio.utils.redaction import redact_text
+        text = redact_text("".join(traceback.format_exception(exc_type, exc_value, exc_tb)))
         logger.error("Uncaught exception\n%s", text, extra={"event": "app.unhandled_exception"})
         try:
             if QApplication.instance() is not None and window.isVisible():
@@ -119,11 +120,11 @@ def _install_exception_hook(window) -> None:
                 box.setWindowTitle("Unexpected error")
                 box.setIcon(QMessageBox.Icon.Critical)
                 box.setText(f"{APP_NAME} hit an unexpected error, but is still running.")
-                box.setInformativeText(f"{exc_type.__name__}: {exc_value}")
+                box.setInformativeText(redact_text(f"{exc_type.__name__}: {exc_value}"))
                 box.setDetailedText(text)
                 box.exec()
-        except Exception:  # pragma: no cover - never recurse
-            pass
+        except RuntimeError:
+            logger.warning("Cannot display error during shutdown")
 
     sys.excepthook = hook
 

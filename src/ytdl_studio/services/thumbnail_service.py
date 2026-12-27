@@ -135,7 +135,7 @@ class ThumbnailService(QObject):
                 raise
             self._last_error.pop(key, None)
             self.ready.emit(key, str(target))
-        except Exception as exc:  # pragma: no cover - network/disk edge cases
+        except (OSError, RuntimeError, ValueError) as exc:  # pragma: no cover - network/disk edge cases
             logger.debug("Thumbnail fetch failed: %s", exc)
             self._last_error[key] = str(exc)
             self.failed.emit(key)

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, time, timedelta, timezone
+from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
 
 from PySide6.QtCore import QDate, Qt, QTimer, Signal
@@ -12,7 +12,6 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDateEdit,
     QFileDialog,
-    QFrame,
     QHBoxLayout,
     QHeaderView,
     QMessageBox,
@@ -37,7 +36,11 @@ from ytdl_studio.ui.components.common import (
     label,
     status_tone,
 )
-from ytdl_studio.ui.desktop import copy_to_clipboard, open_containing_folder, open_local_path
+from ytdl_studio.ui.desktop import (
+    copy_to_clipboard,
+    open_containing_folder,
+    open_local_path,
+)
 from ytdl_studio.ui.theme import ThemeManager
 from ytdl_studio.utils.formatting import format_bytes, format_timestamp, truncate
 
@@ -56,12 +59,12 @@ _SORT_OPTIONS: tuple[tuple[str, str, bool], ...] = (
 
 def _start_of_day_utc(value: QDate) -> datetime:
     day = value.toPython()
-    return datetime.combine(day, time.min).astimezone().astimezone(timezone.utc)
+    return datetime.combine(day, time.min).astimezone().astimezone(UTC)
 
 
 def _end_of_day_utc(value: QDate) -> datetime:
     day = value.toPython()
-    return (datetime.combine(day, time.min) + timedelta(days=1)).astimezone().astimezone(timezone.utc) - timedelta(microseconds=1)
+    return (datetime.combine(day, time.min) + timedelta(days=1)).astimezone().astimezone(UTC) - timedelta(microseconds=1)
 
 
 class HistoryPage(QWidget):
@@ -104,7 +107,7 @@ class HistoryPage(QWidget):
         self.clear_button.clicked.connect(self._clear_history)
         root.addWidget(PageHeader(
             "History",
-            "Every finished download with its result, output files, and error details. Exports contain no credentials.",
+            "Review results and output files. Exports include links and local paths.",
             self._theme,
             actions=[self.export_json_button, self.export_csv_button, self.clear_button],
         ))
@@ -137,7 +140,9 @@ class HistoryPage(QWidget):
         self.extractor_combo.setMinimumWidth(140)
         self.extractor_combo.addItem("All extractors", "")
         self.extractor_combo.currentIndexChanged.connect(self._on_filter_changed)
-        row1.addWidget(self.extractor_combo)
+        fl.addLayout(row1)
+        row1 = QHBoxLayout()
+        row1.addWidget(self.extractor_combo, 1)
 
         self.sort_combo = QComboBox()
         for text, key, descending in _SORT_OPTIONS:
@@ -173,6 +178,8 @@ class HistoryPage(QWidget):
         row2.addWidget(self.to_date)
         row2.addSpacing(6)
         self.result_label = label("", "muted")
+        fl.addLayout(row2)
+        row2 = QHBoxLayout()
         row2.addWidget(self.result_label, 1)
         self.clear_filters_button = IconButton("Clear filters", "x", self._theme, color_key="accent", variant="link", size=13)
         self.clear_filters_button.clicked.connect(self._clear_filters)
@@ -303,7 +310,7 @@ class HistoryPage(QWidget):
             for value in values:
                 self.extractor_combo.addItem(value, value)
             index = self.extractor_combo.findData(current)
-            self.extractor_combo.setCurrentIndex(index if index >= 0 else 0)
+            self.extractor_combo.setCurrentIndex(max(index, 0))
         finally:
             self._loading = False
 
@@ -433,13 +440,13 @@ class HistoryPage(QWidget):
                 add("external", "success", "Open file", lambda: self._open_file(first))
                 add("folder", "text_muted", "Open containing folder", lambda: self._open_folder(first))
             else:
-                add("folder", "text_muted", "Open containing folder", lambda t=task: self._open_folder(t.output_dir))
+                add("folder", "text_muted", "Open containing folder", lambda _checked=False, t=task: self._open_folder(t.output_dir))
         if task.status in {DownloadStatus.FAILED, DownloadStatus.CANCELLED}:
             add("rotate", "accent", "Retry this download", lambda: self._retry(task.id))
         if task.status == DownloadStatus.COMPLETED:
             add("download", "accent", "Download again as a new task", lambda: self._redownload(task.id))
         add("file_text", "text_muted", "Details & log", lambda: self.details_requested.emit(task.id))
-        add("copy", "text_muted", "Copy source URL", lambda t=task: self._copy_url(t.url))
+        add("copy", "text_muted", "Copy source URL", lambda _checked=False, t=task: self._copy_url(t.url))
         add("trash", "danger", "Remove from history…", lambda: self._delete(task.id), variant="icon_danger")
         layout.addStretch(1)
         return holder
@@ -525,7 +532,7 @@ class HistoryPage(QWidget):
             box.setDefaultButton(cancel_button)
             box.exec()
             clicked = box.clickedButton()
-            if clicked is cancel_button:
+            if clicked not in (entry_button, files_button):
                 return
             delete_file = clicked is files_button
         else:

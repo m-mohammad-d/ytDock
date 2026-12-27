@@ -6,7 +6,7 @@ import json
 import logging
 import logging.handlers
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from ytdl_studio.utils.redaction import redact_text
@@ -20,7 +20,7 @@ class JsonFormatter(logging.Formatter):
     def format(self, record: logging.LogRecord) -> str:
         message = redact_text(record.getMessage())
         payload: dict[str, object] = {
-            "ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+            "ts": datetime.now(UTC).isoformat(timespec="milliseconds"),
             "level": record.levelname,
             "logger": record.name,
             "message": message,
@@ -50,8 +50,8 @@ def configure_logging(log_dir: Path, *, level: str = "INFO", console: bool = Fal
         root.removeHandler(handler)
         try:
             handler.close()
-        except Exception:  # pragma: no cover - best effort cleanup
-            pass
+        except (OSError, ValueError):
+            logging.getLogger(__name__).warning("Could not close the previous log handler")
 
     file_handler = logging.handlers.RotatingFileHandler(
         log_path, maxBytes=2_000_000, backupCount=4, encoding="utf-8", delay=True

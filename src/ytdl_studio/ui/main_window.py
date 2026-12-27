@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable
 
 from PySide6.QtCore import QByteArray, Qt, QTimer
 from PySide6.QtGui import QGuiApplication, QKeySequence, QShortcut
@@ -14,6 +13,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QScrollArea,
     QStackedWidget,
+    QTabBar,
     QVBoxLayout,
     QWidget,
 )
@@ -24,13 +24,13 @@ from ytdl_studio.ui.components.common import (
     IconButton,
     IconTile,
     Toast,
-    label,
 )
 from ytdl_studio.ui.dialogs import TaskDetailDialog
 from ytdl_studio.ui.pages.active import ActivePage
 from ytdl_studio.ui.pages.advanced_options import AdvancedOptionsPage
 from ytdl_studio.ui.pages.cli_console import CliConsolePage
 from ytdl_studio.ui.pages.dashboard import DashboardPage
+from ytdl_studio.ui.pages.downloads import Downloads
 from ytdl_studio.ui.pages.history import HistoryPage
 from ytdl_studio.ui.pages.library import LibraryPage
 from ytdl_studio.ui.pages.new_download import NewDownloadPage
@@ -41,37 +41,39 @@ from ytdl_studio.utils.formatting import format_speed
 
 logger = logging.getLogger(__name__)
 
-NAV_SECTIONS: tuple[tuple[str, tuple[tuple[str, str, str], ...]], ...] = (
+NAV_SECTIONS = (
     (
         "Workspace",
         (
-            ("dashboard", "Dashboard", "dashboard"),
-            ("new_download", "New Download", "plus_circle"),
-            ("queue", "Download Queue", "queue"),
-            ("active", "Active Downloads", "activity"),
-        ),
-    ),
-    (
-        "Library",
-        (
+            ("dashboard", "Home", "download"),
+            ("queue", "Downloads", "queue"),
+            ("library", "Library", "library"),
             ("history", "History", "history"),
-            ("library", "Media Library", "library"),
         ),
     ),
     (
         "Tools",
         (
-            ("advanced", "Advanced Options", "sliders"),
+            ("advanced", "Advanced", "sliders"),
             ("cli", "CLI Console", "terminal"),
         ),
     ),
 )
 
+SUBPAGES = {
+    "dashboard": (("dashboard", "Quick download"), ("new_download", "Batch & formats")),
+    "queue": (("queue", "Queued"), ("active", "Active"), ("completed", "Completed")),
+    "history": (("history", "History"), ("overview", "Activity")),
+}
+PARENT = {key: parent for parent, items in SUBPAGES.items() for key, _ in items}
+
 PAGE_META: dict[str, tuple[str, str]] = {
-    "dashboard": ("Dashboard", "Workspace"),
+    "dashboard": ("Home", "Workspace"),
+    "completed": ("Completed", "Library"),
     "new_download": ("New Download", "Workspace"),
     "queue": ("Download Queue", "Workspace"),
     "active": ("Active Downloads", "Workspace"),
+    "overview": ("Activity", "Library"),
     "history": ("History", "Library"),
     "library": ("Media Library", "Library"),
     "advanced": ("Advanced Options", "Tools"),
@@ -79,13 +81,28 @@ PAGE_META: dict[str, tuple[str, str]] = {
     "settings": ("Settings", "Application"),
 }
 
-_SHORTCUT_ORDER = ("dashboard", "new_download", "queue", "active", "history", "library", "advanced", "cli", "settings")
+_SHORTCUT_ORDER = (
+    "dashboard",
+    "new_download",
+    "queue",
+    "active",
+    "history",
+    "library",
+    "advanced",
+    "cli",
+    "settings",
+)
 
 
 class MainWindow(QMainWindow):
     """Application shell that hosts every page and wires cross-page navigation."""
 
-    def __init__(self, app: ApplicationContext, theme: ThemeManager, parent: QWidget | None = None) -> None:
+    def __init__(
+        self,
+        app: ApplicationContext,
+        theme: ThemeManager,
+        parent: QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self._app = app
         self._theme = theme
@@ -93,11 +110,9 @@ class MainWindow(QMainWindow):
         self._nav_buttons: dict[str, IconButton] = {}
         self._nav_labels: dict[str, str] = {}
         self._detail_dialogs: dict[str, TaskDetailDialog] = {}
-        self._toast_timer = QTimer(self)
-        self._toast_timer.setSingleShot(True)
 
         self.setWindowTitle(APP_NAME)
-        self.setMinimumSize(1120, 720)
+        self.setMinimumSize(800, 560)
         self._restore_geometry()
 
         self._build()
@@ -115,11 +130,13 @@ class MainWindow(QMainWindow):
         restored = False
         if encoded:
             try:
-                restored = self.restoreGeometry(QByteArray.fromBase64(encoded.encode("ascii")))
+                restored = self.restoreGeometry(
+                    QByteArray.fromBase64(encoded.encode("ascii"))
+                )
             except Exception:  # noqa: BLE001 - corrupted geometry falls back to defaults
                 restored = False
         if not restored:
-            self.resize(1380, 900)
+            self.resize(1280, 720)
             screen = QGuiApplication.primaryScreen()
             if screen is not None:
                 available = screen.availableGeometry()
@@ -132,16 +149,28 @@ class MainWindow(QMainWindow):
         try:
             encoded = bytes(self.saveGeometry().toBase64()).decode("ascii")
             self._app.settings.set("ui.window_geometry", encoded)
-        except Exception:  # noqa: BLE001 - never block closing on a settings failure
+        except Exception:
             logger.exception("Could not persist window geometry")
 
-    def closeEvent(self, event) -> None:  # noqa: N802 - Qt naming
+    def closeEvent(self, event) -> None:
         self._save_geometry()
-        self._toast_timer.stop()
+        # A queued refresh must not query a disposed profile after close.
+        for timer in self.findChildren(QTimer):
+            timer.stop()
         super().closeEvent(event)
 
-    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt naming
+    def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
+        if hasattr(self, "collapse_items"):
+            compact = self.width() < 1040
+            self.sidebar.setFixedWidth(80 if compact else 206)
+            for item in self.collapse_items:
+                item.setVisible(not compact)
+            for key, button in self._nav_buttons.items():
+                title = self._nav_labels[key]
+                button.setAccessibleName(title)
+                button.setToolTip(title)
+                button.setText("" if compact else title)
         if hasattr(self, "_toast") and self._toast.isVisible():
             self._toast.reposition(self.width(), 68)
 
@@ -163,12 +192,18 @@ class MainWindow(QMainWindow):
         right_layout.setSpacing(0)
         right_layout.addWidget(self._build_topbar())
 
+        self.tabs = QTabBar()
+        self.tabs.setExpanding(False)
+        self.tabs.setAccessibleName("Views")
+        self.tabs.currentChanged.connect(self._select_tab)
+        right_layout.addWidget(self.tabs)
         self.stack = QStackedWidget()
         right_layout.addWidget(self.stack, 1)
         root.addWidget(right, 1)
 
         # Pages
-        self.dashboard_page = DashboardPage(self._app, self._theme)
+        self.dashboard_page = Downloads(self._app, self._theme)
+        self.completed_page = Downloads(self._app, self._theme, True)
         self.new_download_page = NewDownloadPage(self._app, self._theme)
         self.queue_page = QueuePage(self._app, self._theme)
         self.active_page = ActivePage(self._app, self._theme)
@@ -179,17 +214,26 @@ class MainWindow(QMainWindow):
         self.settings_page = SettingsPage(self._app, self._theme)
         self._pages: dict[str, QWidget] = {
             "dashboard": self.dashboard_page,
+            "completed": self.completed_page,
             "new_download": self.new_download_page,
             "queue": self.queue_page,
             "active": self.active_page,
+            "overview": DashboardPage(self._app, self._theme),
             "history": self.history_page,
             "library": self.library_page,
             "advanced": self.advanced_page,
             "cli": self.cli_page,
             "settings": self.settings_page,
         }
-        for page in self._pages.values():
-            self.stack.addWidget(page)
+        self._hosts = {}
+        for key, page in self._pages.items():
+            host = QScrollArea()
+            host.setWidgetResizable(True)
+            host.setFrameShape(QFrame.NoFrame)
+            host.setWidget(page)
+            page.setAutoFillBackground(False)
+            self._hosts[key] = host
+            self.stack.addWidget(host)
 
         self._toast = Toast(self._theme, central)
         self._toast.reposition(self.width(), 68)
@@ -197,7 +241,8 @@ class MainWindow(QMainWindow):
     def _build_sidebar(self) -> QFrame:
         sidebar = QFrame()
         sidebar.setObjectName("Sidebar")
-        sidebar.setFixedWidth(240)
+        self.sidebar = sidebar
+        sidebar.setFixedWidth(206)
         layout = QVBoxLayout(sidebar)
         layout.setContentsMargins(14, 16, 14, 12)
         layout.setSpacing(6)
@@ -206,10 +251,17 @@ class MainWindow(QMainWindow):
         brand = QHBoxLayout()
         brand.setContentsMargins(4, 0, 4, 6)
         brand.setSpacing(10)
-        brand.addWidget(IconTile(
-            "download", self._theme, color_key="on_accent", tile_key="accent",
-            size=38, icon_size=19, radius=11,
-        ))
+        brand.addWidget(
+            IconTile(
+                "download",
+                self._theme,
+                color_key="on_accent",
+                tile_key="accent",
+                size=38,
+                icon_size=19,
+                radius=11,
+            )
+        )
         brand_text = QVBoxLayout()
         brand_text.setSpacing(0)
         title = QLabel(APP_NAME)
@@ -239,7 +291,14 @@ class MainWindow(QMainWindow):
                 nav_layout.addSpacing(8)
             nav_layout.addWidget(section)
             for key, text, icon_name in items:
-                button = IconButton(text, icon_name, self._theme, color_key="text_muted", variant="nav", size=17)
+                button = IconButton(
+                    text,
+                    icon_name,
+                    self._theme,
+                    color_key="text_muted",
+                    variant="nav",
+                    size=17,
+                )
                 button.setCheckable(True)
                 button.setCursor(Qt.CursorShape.PointingHandCursor)
                 button.clicked.connect(lambda _checked=False, k=key: self.navigate(k))
@@ -263,10 +322,17 @@ class MainWindow(QMainWindow):
         self._engine_dot.setFixedWidth(14)
         top.addWidget(self._engine_dot)
         self._engine_title = QLabel("Checking yt-dlp…")
-        self._engine_title.setStyleSheet("font-size: 12px; font-weight: 700; background: transparent;")
+        self._engine_title.setStyleSheet(
+            "font-size: 12px; font-weight: 700; background: transparent;"
+        )
         top.addWidget(self._engine_title, 1)
         self._engine_button = IconButton(
-            "", "chevron_right", self._theme, color_key="text_muted", variant="icon", icon_only=True,
+            "",
+            "chevron_right",
+            self._theme,
+            color_key="text_muted",
+            variant="icon",
+            icon_only=True,
             tooltip="Open Dependencies settings",
         )
         self._engine_button.setFixedSize(24, 24)
@@ -280,10 +346,19 @@ class MainWindow(QMainWindow):
         layout.addWidget(engine_card)
 
         # Settings + version footer
-        settings_button = IconButton("Settings", "settings", self._theme, color_key="text_muted", variant="nav", size=17)
+        settings_button = IconButton(
+            "Settings",
+            "settings",
+            self._theme,
+            color_key="text_muted",
+            variant="nav",
+            size=17,
+        )
         settings_button.setCheckable(True)
         settings_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        settings_button.clicked.connect(lambda _checked=False: self.navigate("settings"))
+        settings_button.clicked.connect(
+            lambda _checked=False: self.navigate("settings")
+        )
         layout.addWidget(settings_button)
         self._nav_buttons["settings"] = settings_button
         self._nav_labels["settings"] = "Settings"
@@ -291,6 +366,13 @@ class MainWindow(QMainWindow):
         footer.setObjectName("SidebarSection")
         footer.setStyleSheet("padding: 2px 4px 0 4px;")
         layout.addWidget(footer)
+        self.collapse_items = [
+            title,
+            subtitle,
+            engine_card,
+            footer,
+            *nav_content.findChildren(QLabel),
+        ]
         return sidebar
 
     def _build_topbar(self) -> QFrame:
@@ -313,23 +395,47 @@ class MainWindow(QMainWindow):
         layout.addLayout(title_col)
         layout.addStretch(1)
 
-        self._engine_pill = IconButton("", "alert", self._theme, color_key="warning", variant="chip", size=13)
+        self._engine_pill = IconButton(
+            "", "alert", self._theme, color_key="warning", variant="chip", size=13
+        )
         self._engine_pill.clicked.connect(self._open_dependencies)
         self._engine_pill.hide()
         layout.addWidget(self._engine_pill, 0, Qt.AlignmentFlag.AlignVCenter)
 
         self._speed_pill = QLabel("Idle")
         self._speed_pill.setProperty("role", "pill")
-        self._speed_pill.setToolTip("Live aggregate download speed and active task count")
+        self._speed_pill.setToolTip(
+            "Live aggregate download speed and active task count"
+        )
         layout.addWidget(self._speed_pill, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self._theme_button = IconButton("", "sun", self._theme, color_key="text_muted", variant="icon", icon_only=True, tooltip="Switch theme")
+        self._theme_button = IconButton(
+            "",
+            "sun",
+            self._theme,
+            color_key="text_muted",
+            variant="icon",
+            icon_only=True,
+            tooltip="Switch theme",
+        )
         self._theme_button.clicked.connect(self._toggle_theme)
         layout.addWidget(self._theme_button, 0, Qt.AlignmentFlag.AlignVCenter)
 
-        self._settings_shortcut_button = IconButton("", "settings", self._theme, color_key="text_muted", variant="icon", icon_only=True, tooltip="Settings (Ctrl+,)")
-        self._settings_shortcut_button.clicked.connect(lambda: self.navigate("settings"))
-        layout.addWidget(self._settings_shortcut_button, 0, Qt.AlignmentFlag.AlignVCenter)
+        self._settings_shortcut_button = IconButton(
+            "",
+            "settings",
+            self._theme,
+            color_key="text_muted",
+            variant="icon",
+            icon_only=True,
+            tooltip="Settings (Ctrl+,)",
+        )
+        self._settings_shortcut_button.clicked.connect(
+            lambda: self.navigate("settings")
+        )
+        layout.addWidget(
+            self._settings_shortcut_button, 0, Qt.AlignmentFlag.AlignVCenter
+        )
         return topbar
 
     def _build_shortcuts(self) -> None:
@@ -342,12 +448,21 @@ class MainWindow(QMainWindow):
         settings_shortcut.activated.connect(lambda: self.navigate("settings"))
         new_shortcut = QShortcut(QKeySequence("Ctrl+N"), self)
         new_shortcut.setContext(Qt.ShortcutContext.ApplicationShortcut)
-        new_shortcut.activated.connect(lambda: self.navigate("new_download"))
+        new_shortcut.activated.connect(lambda: self.navigate("dashboard"))
+        for seq in ("Ctrl+Enter", "Ctrl+Return"):
+            shortcut = QShortcut(QKeySequence(seq), self.dashboard_page)
+            shortcut.setContext(Qt.WidgetWithChildrenShortcut)
+            shortcut.activated.connect(self.dashboard_page.composer.analyze.click)
 
     # =================================================================== signals
     def _connect(self) -> None:
         bus = self._app.events
-        for page in (self.dashboard_page, self.new_download_page, self.queue_page, self.active_page):
+        for page in (
+            self._pages["overview"],
+            self.new_download_page,
+            self.queue_page,
+            self.active_page,
+        ):
             page.navigate_requested.connect(self.navigate)
         self.history_page.navigate_requested.connect(self.navigate)
         self.history_page.details_requested.connect(self.open_details)
@@ -360,7 +475,6 @@ class MainWindow(QMainWindow):
         bus.stats_changed.connect(self._on_stats_changed)
         bus.queue_changed.connect(self._on_stats_changed)
         bus.download_added.connect(lambda _t: self._on_stats_changed())
-        bus.download_updated.connect(lambda _t: self._on_stats_changed())
         bus.download_removed.connect(lambda _id: self._on_stats_changed())
         bus.settings_changed.connect(self._on_setting_changed)
         bus.engine_changed.connect(self._on_engine_changed)
@@ -381,32 +495,52 @@ class MainWindow(QMainWindow):
             return
         page = self._pages[key]
         self._current_key = key
-        if self.stack.currentWidget() is not page:
-            self.stack.setCurrentWidget(page)
+        self.stack.setCurrentWidget(self._hosts[key])
+        if key == "dashboard":
+            self.dashboard_page.composer.url.setFocus()
         self._sync_nav()
         self._update_topbar_title()
         on_show = getattr(page, "on_show", None)
         if callable(on_show):
             try:
                 on_show()
-            except Exception:  # noqa: BLE001 - a page refresh error must not break navigation
+            except Exception:
                 logger.exception("Page %s failed to refresh on show", key)
         if persist and self._app.settings.get_str("ui.last_page", "dashboard") != key:
             try:
                 self._app.settings.set("ui.last_page", key)
-            except Exception:  # noqa: BLE001
+            except Exception:
                 logger.exception("Could not persist last page")
 
+    def _select_tab(self, index: int) -> None:
+        if index >= 0:
+            self.navigate(self.tabs.tabData(index))
+
     def _sync_nav(self) -> None:
+        parent = PARENT.get(self._current_key, self._current_key)
+        items = SUBPAGES.get(parent, ())
+        self.tabs.blockSignals(True)
+        if self.tabs.tabData(0) != parent:
+            while self.tabs.count():
+                self.tabs.removeTab(0)
+            for key, title in items:
+                self.tabs.setTabData(self.tabs.addTab(title), key)
+        for index, (key, _) in enumerate(items):
+            if key == self._current_key:
+                self.tabs.setCurrentIndex(index)
+        self.tabs.blockSignals(False)
+        self.tabs.setVisible(bool(items))
         for key, button in self._nav_buttons.items():
-            active = key == self._current_key
+            active = key == parent
             button.blockSignals(True)
             button.setChecked(active)
             button.blockSignals(False)
             button.set_color_key("accent" if active else "text_muted")
 
     def _update_topbar_title(self) -> None:
-        title, section = PAGE_META.get(self._current_key, (self._current_key.title(), ""))
+        title, section = PAGE_META.get(
+            self._current_key, (self._current_key.title(), "")
+        )
         self._top_title.setText(title)
         self._top_subtitle.setText(section)
 
@@ -433,7 +567,9 @@ class MainWindow(QMainWindow):
             self._detail_dialogs.pop(task_id, None)
         dialog = TaskDetailDialog(self._app, self._theme, task_id, self)
         self._detail_dialogs[task_id] = dialog
-        dialog.finished.connect(lambda _result, tid=task_id: self._detail_dialogs.pop(tid, None))
+        dialog.finished.connect(
+            lambda _result, tid=task_id: self._detail_dialogs.pop(tid, None)
+        )
         dialog.show()
         dialog.raise_()
 
@@ -450,7 +586,7 @@ class MainWindow(QMainWindow):
         new_mode = self._theme.toggle()
         try:
             self._app.settings.set("ui.theme", new_mode)
-        except Exception:  # noqa: BLE001
+        except Exception:
             logger.exception("Could not persist theme")
         self._refresh_theme_button()
 
@@ -484,18 +620,30 @@ class MainWindow(QMainWindow):
             if ff_probing:
                 detail = "Checking FFmpeg…"
             elif ffmpeg.available:
-                detail = f"FFmpeg {ffmpeg.ffmpeg_version or 'ready'}" + ("" if ffmpeg.ffprobe_available else " (ffprobe missing)")
+                detail = f"FFmpeg {ffmpeg.ffmpeg_version or 'ready'}" + (
+                    "" if ffmpeg.ffprobe_available else " (ffprobe missing)"
+                )
             else:
                 detail = "FFmpeg not found (optional)"
         else:
             dot_key, title = "danger", "yt-dlp not detected"
             detail = "Open Settings → Dependencies to configure it"
-        self._engine_dot.setStyleSheet(f"color: {p[dot_key]}; font-size: 13px; background: transparent; font-weight: 700;")
+        self._engine_dot.setStyleSheet(
+            f"color: {p[dot_key]}; font-size: 13px; background: transparent; font-weight: 700;"
+        )
         self._engine_title.setText(title)
-        self._engine_title.setStyleSheet(f"font-size: 12px; font-weight: 700; color: {p['text']}; background: transparent;")
-        self._engine_title.setToolTip(f"{info.path}  ·  {info.source_label}" if info.available else (info.error or "yt-dlp not detected"))
+        self._engine_title.setStyleSheet(
+            f"font-size: 12px; font-weight: 700; color: {p['text']}; background: transparent;"
+        )
+        self._engine_title.setToolTip(
+            f"{info.path}  ·  {info.source_label}"
+            if info.available
+            else (info.error or "yt-dlp not detected")
+        )
         self._engine_detail.setText(detail)
-        self._engine_detail.setStyleSheet(f"font-size: 11px; color: {p['text_muted'] if dot_key != 'danger' else p['text_faint']}; background: transparent;")
+        self._engine_detail.setStyleSheet(
+            f"font-size: 11px; color: {p['text_muted'] if dot_key != 'danger' else p['text_faint']}; background: transparent;"
+        )
 
         # Top-bar warning pill
         if probing or self._app.ytdlp.is_probing:
@@ -537,14 +685,6 @@ class MainWindow(QMainWindow):
         if active or summary.paused:
             title += f" — {active + summary.paused} active"
         self.setWindowTitle(title)
-        # Sidebar counts
-        queue_button = self._nav_buttons.get("queue")
-        if queue_button is not None:
-            queue_button.setText(f"Download Queue  ·  {summary.pending}" if summary.pending else "Download Queue")
-        active_button = self._nav_buttons.get("active")
-        if active_button is not None:
-            count = summary.active + summary.paused
-            active_button.setText(f"Active Downloads  ·  {count}" if count else "Active Downloads")
 
     # ===================================================================== toasts
     def _on_notification(self, level: str, title: str, message: str) -> None:
@@ -555,4 +695,4 @@ class MainWindow(QMainWindow):
         self._toast.reposition(self.width(), 68)
 
 
-__all__ = ["MainWindow", "NAV_SECTIONS", "PAGE_META"]
+__all__ = ["NAV_SECTIONS", "PAGE_META", "MainWindow"]

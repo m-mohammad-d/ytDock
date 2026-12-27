@@ -65,7 +65,7 @@ class SubtitleOptions:
         return asdict(self)
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any] | None) -> "SubtitleOptions":
+    def from_dict(cls, data: dict[str, Any] | None) -> SubtitleOptions:
         data = data or {}
         return cls(
             write_subs=bool(data.get("write_subs", False)),
@@ -95,7 +95,7 @@ class PlaylistOptions:
         return asdict(self)
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any] | None) -> "PlaylistOptions":
+    def from_dict(cls, data: dict[str, Any] | None) -> PlaylistOptions:
         data = data or {}
 
         def optional_int(key: str) -> int | None:
@@ -129,7 +129,7 @@ class DownloadOptions:
 
     output_dir: str = ""
     output_template: str = ""
-    format_selector: str = "bestvideo*+bestaudio/best"
+    format_selector: str = "bv*+ba/b"
     format_sort: str = ""
     merge_output_format: str = ""
     recode_video: str = ""
@@ -146,6 +146,13 @@ class DownloadOptions:
     playlist: PlaylistOptions = field(default_factory=PlaylistOptions)
     extra_args: tuple[str, ...] = ()
     raw_cli: bool = False
+    # Structured quality choices kept alongside the generated selector so the
+    # task record remains self-describing. Existing records without these
+    # fields load with defaults and keep their stored format_selector.
+    resolution: int | None = None
+    frame_rate: int | None = None
+    video_codec: str = ""
+    audio_codec: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -153,16 +160,30 @@ class DownloadOptions:
         return data
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any] | None) -> "DownloadOptions":
+    def from_dict(cls, data: dict[str, Any] | None) -> DownloadOptions:
         data = data or {}
         known = {
             "output_dir", "output_template", "format_selector", "format_sort", "merge_output_format",
             "recode_video", "remux_video", "audio_only", "audio_format", "audio_quality",
             "embed_thumbnail", "embed_metadata", "write_thumbnail",
             "write_description", "write_info_json", "extra_args", "raw_cli",
+            "resolution", "frame_rate", "video_codec", "audio_codec",
         }
         values = {key: data[key] for key in known if key in data}
         values["extra_args"] = tuple(str(token) for token in values.get("extra_args", []))
+        for key in ("resolution", "frame_rate"):
+            if key in values:
+                raw = values[key]
+                if raw in (None, ""):
+                    values[key] = None
+                else:
+                    try:
+                        values[key] = int(raw)
+                    except (TypeError, ValueError):
+                        values[key] = None
+        for key in ("video_codec", "audio_codec"):
+            if key in values:
+                values[key] = str(values[key] or "")
         values["subtitles"] = SubtitleOptions.from_dict(data.get("subtitles"))
         values["playlist"] = PlaylistOptions.from_dict(data.get("playlist"))
         return cls(**values)
@@ -171,7 +192,7 @@ class DownloadOptions:
         return json.dumps(self.to_dict(), ensure_ascii=False, sort_keys=True)
 
     @classmethod
-    def from_json(cls, value: str | None) -> "DownloadOptions":
+    def from_json(cls, value: str | None) -> DownloadOptions:
         if not value:
             return cls()
         try:
@@ -246,10 +267,10 @@ class DownloadTask:
             return self.options.merge_output_format
         return "media"
 
-    def with_changes(self, **changes: Any) -> "DownloadTask":
+    def with_changes(self, **changes: Any) -> DownloadTask:
         return replace(self, **changes)
 
-    def copy(self) -> "DownloadTask":
+    def copy(self) -> DownloadTask:
         return replace(self)
 
 

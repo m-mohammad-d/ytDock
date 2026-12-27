@@ -26,6 +26,7 @@ from ytdl_studio.core.application import ApplicationContext
 from ytdl_studio.core.config import (
     APP_DESCRIPTION,
     APP_NAME,
+    APP_URL,
     APP_VERSION,
     SUPPORTED_AUDIO_FORMATS,
 )
@@ -49,7 +50,7 @@ _QUALITY_CHOICES = (
     ("4", "4"), ("5", "5 — standard"), ("6", "6"), ("7", "7"), ("8", "8"), ("9", "9"), ("10", "10 — worst"),
 )
 _STARTUP_CHOICES = (
-    ("dashboard", "Dashboard"),
+    ("dashboard", "Home"),
     ("new_download", "New Download"),
     ("queue", "Download Queue"),
     ("history", "History"),
@@ -219,6 +220,15 @@ class SettingsPage(QWidget):
         browse_temp = IconButton("Browse", "folder", self._theme, color_key="text", variant="secondary", size=14)
         browse_temp.clicked.connect(self._browse_temp_dir)
         self._add_row(sgrid, 1, "Temporary folder", self._temp_holder(browse_temp), "Passed as --paths temp:<folder> for intermediate .part files during merges and conversions.")
+        self.ask = QCheckBox("Ask where to save each download")
+        self.ask.toggled.connect(lambda value: self._commit("download.ask", value))
+        self._add_row(sgrid, 2, "Quick download", self.ask)
+        self.kind = self._combo([("Video","Video"),("Audio","Audio")])
+        self.quality = self._combo([(v,v) for v in ("Best available","2160p","1440p","1080p","720p","480p")])
+        self.kind.currentIndexChanged.connect(lambda _: self._commit_combo("download.kind", self.kind))
+        self.quality.currentIndexChanged.connect(lambda _: self._commit_combo("download.quality", self.quality))
+        self._add_row(sgrid, 3, "Default media", self.kind)
+        self._add_row(sgrid, 4, "Preferred resolution", self.quality)
         sl.addLayout(sgrid)
         layout.addWidget(storage)
 
@@ -230,9 +240,9 @@ class SettingsPage(QWidget):
         self._add_row(bgrid, 0, "Concurrent downloads", self.concurrent_spin, "1–10 downloads may run at the same time. Queued tasks start automatically as slots free up.")
         self.default_format_edit = QLineEdit()
         self.default_format_edit.setProperty("mono", "true")
-        self.default_format_edit.setPlaceholderText("bestvideo*+bestaudio/best")
+        self.default_format_edit.setPlaceholderText("bv*+ba/b")
         self.default_format_edit.editingFinished.connect(lambda: self._commit_text("download.default_format", self.default_format_edit))
-        self._add_row(bgrid, 1, "Default format selector", self.default_format_edit, "yt-dlp -f expression used by the “Best quality” preset. Examples: bestvideo*+bestaudio/best, best[height<=?1080].")
+        self._add_row(bgrid, 1, "Default format selector", self.default_format_edit, "yt-dlp -f expression used when no inspected format is selected. Examples: bv*+ba/b, ba/b, b[height<=?1080].")
         self.template_edit = QLineEdit()
         self.template_edit.setProperty("mono", "true")
         self.template_edit.setPlaceholderText("%(title)s [%(id)s].%(ext)s")
@@ -499,7 +509,7 @@ class SettingsPage(QWidget):
         row.setSpacing(8)
         for text, icon_name, url in (
             ("yt-dlp on GitHub", "external", "https://github.com/yt-dlp/yt-dlp"),
-            ("yt-dlp releases", "download", "https://github.com/yt-dlp/yt-dlp/releases"),
+            ("Project", "external", APP_URL),
             ("FFmpeg", "external", "https://ffmpeg.org/"),
         ):
             button = IconButton(text, icon_name, self._theme, color_key="text", variant="secondary", size=14)
@@ -564,7 +574,7 @@ class SettingsPage(QWidget):
 
     def _set_combo(self, combo: QComboBox, value: str) -> None:
         index = combo.findData(value)
-        combo.setCurrentIndex(index if index >= 0 else 0)
+        combo.setCurrentIndex(max(index, 0))
 
     def _load_general(self) -> None:
         settings = self._app.settings
@@ -580,6 +590,9 @@ class SettingsPage(QWidget):
 
     def _load_downloads(self) -> None:
         settings = self._app.settings
+        self.ask.setChecked(settings.get_bool("download.ask"))
+        self._set_combo(self.kind,settings.get_str("download.kind"))
+        self._set_combo(self.quality,settings.get_str("download.quality"))
         self.download_dir_edit.setText(settings.get_str("download.directory"))
         self.temp_dir_edit.setText(settings.get_str("download.temp_directory"))
         self.concurrent_spin.setValue(settings.get_int("download.max_concurrent", 3))
@@ -855,6 +868,9 @@ class SettingsPage(QWidget):
     def _update_ytdlp(self) -> None:
         info = self._app.ytdlp.info
         if not info.available:
+            return
+        from ytdl_studio.ui.dialogs import confirm
+        if not confirm(self, "Update yt-dlp?", "Run the configured executable’s self-update?", confirm_text="Update"):
             return
         self.yt_update_status.setText("Running yt-dlp self-update (-U). This can take a moment…")
         if not self._app.ytdlp.self_update():

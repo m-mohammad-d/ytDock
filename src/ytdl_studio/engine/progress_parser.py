@@ -9,6 +9,7 @@ stages, warnings, and errors.
 
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass
 
@@ -76,7 +77,7 @@ def _optional_int(value: str) -> int | None:
         return None
     try:
         return int(float(value.strip()))
-    except ValueError:
+    except (ValueError, OverflowError):
         return None
 
 
@@ -85,9 +86,9 @@ def _optional_float(value: str) -> float | None:
         return None
     try:
         result = float(value.strip())
-    except ValueError:
+    except (ValueError, OverflowError):
         return None
-    if result != result:  # NaN
+    if not math.isfinite(result):  # NaN
         return None
     return result
 
@@ -168,8 +169,7 @@ class ProgressParser:
 
     def _parse_progress(self, line: str) -> ProgressUpdate:
         body = line[len(PROGRESS_PREFIX):]
-        if body.startswith("\t"):
-            body = body[1:]
+        body = body.removeprefix("\t")
         values = body.split("\t")
         progress, status, ok = parse_progress_fields(values)
         if not ok or progress is None:
@@ -182,8 +182,7 @@ class ProgressParser:
 
     def _parse_item(self, line: str) -> ProgressUpdate:
         body = line[len(ITEM_PREFIX):]
-        if body.startswith("\t"):
-            body = body[1:]
+        body = body.removeprefix("\t")
         parts = body.split("\t", 2)
         index = _optional_int(parts[0]) if len(parts) > 0 else None
         count = _optional_int(parts[1]) if len(parts) > 1 else None
@@ -198,8 +197,7 @@ class ProgressParser:
 
     def _parse_file(self, line: str) -> ProgressUpdate:
         body = line[len(FILE_PREFIX):]
-        if body.startswith("\t"):
-            body = body[1:]
+        body = body.removeprefix("\t")
         filepath = body.strip()
         if not filepath:
             return ProgressUpdate(kind="info", raw=line, message=line)

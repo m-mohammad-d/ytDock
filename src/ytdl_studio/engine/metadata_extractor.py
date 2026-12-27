@@ -8,14 +8,21 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+import time
 import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
-from PySide6.QtCore import QObject, Signal
+from PySide6.QtCore import QObject, QTimer, Signal
 
+from ytdl_studio.core.exceptions import YtdlStudioError
 from ytdl_studio.engine.argument_builder import BuildContext, build_metadata_args
-from ytdl_studio.engine.error_classifier import ErrorInfo, classify_error, extract_error_line
+from ytdl_studio.engine.error_classifier import (
+    ErrorInfo,
+    classify_error,
+    extract_error_line,
+)
 from ytdl_studio.engine.process_manager import ProcessManager
 from ytdl_studio.engine.yt_dlp_manager import YtDlpManager
 from ytdl_studio.utils.redaction import redact_text
@@ -23,35 +30,34 @@ from ytdl_studio.utils.redaction import redact_text
 logger = logging.getLogger(__name__)
 
 _MAX_METADATA_BYTES = 64 * 1024 * 1024
+_METADATA_CACHE_TTL_SECONDS = 600.0
+_METADATA_CACHE_MAX_ENTRIES = 32
 
 
 def _safe_int(value: Any) -> int | None:
     if value is None or isinstance(value, bool):
         return None
-    if isinstance(value, (int, float)):
-        return int(value)
+    if isinstance(value, int):
+        return value
     try:
         text = str(value).strip()
         if not text or text.lower() in {"na", "n/a", "none", "null"}:
             return None
         return int(float(text))
-    except (ValueError, TypeError):
+    except (OverflowError, ValueError, TypeError):
         return None
 
 
 def _safe_float(value: Any) -> float | None:
     if value is None or isinstance(value, bool):
         return None
-    if isinstance(value, (int, float)):
-        result = float(value)
-        return None if result != result else result
     try:
         text = str(value).strip()
         if not text or text.lower() in {"na", "n/a", "none", "null"}:
             return None
         result = float(text)
-        return None if result != result else result
-    except (ValueError, TypeError):
+        return None if not math.isfinite(result) else result
+    except (OverflowError, ValueError, TypeError):
         return None
 
 
@@ -93,15 +99,33 @@ class FormatInfo:
 
     @property
     def has_video(self) -> bool:
-        return self.vcodec.lower() not in {"", "none"}
+        return self.vcodec.lower() not in {"", "none", "unknown"} or self.height is not None
 
     @property
     def has_audio(self) -> bool:
-        return self.acodec.lower() not in {"", "none"}
+        return self.acodec.lower() not in {"", "none", "unknown"}
+
+    @property
+    def is_combined(self) -> bool:
+        return self.has_video and self.has_audio
+
+    @property
+    def is_video_only(self) -> bool:
+        return self.has_video and not self.has_audio
+
+    @property
+    def is_audio_only(self) -> bool:
+        return self.has_audio and not self.has_video
+
+    @property
+    def bitrate(self) -> float | None:
+        """Best available bitrate estimate in kbps (audio, video, then total)."""
+
+        return self.abr if self.abr is not None else (self.vbr if self.vbr is not None else self.tbr)
 
     @property
     def kind(self) -> str:
-        if self.has_video and self.has_audio:
+        if self.is_combined:
             return "Video + Audio"
         if self.has_video:
             return "Video only"
@@ -119,11 +143,11 @@ class FormatInfo:
 
     @property
     def vcodec_label(self) -> str:
-        return "—" if self.vcodec.lower() in {"", "none"} else self.vcodec
+        return "—" if self.vcodec.lower() in {"", "none", "unknown"} else self.vcodec
 
     @property
     def acodec_label(self) -> str:
-        return "—" if self.acodec.lower() in {"", "none"} else self.acodec
+        return "—" if self.acodec.lower() in {"", "none", "unknown"} else self.acodec
 
 
 def _parse_format(raw: dict[str, Any]) -> FormatInfo:
@@ -242,9 +266,9 @@ class MediaMetadata:
         return "Single media"
 
     @classmethod
-    def from_ytdlp(cls, data: dict[str, Any], request_url: str) -> "MediaMetadata":
+    def from_ytdlp(cls, data: dict[str, Any], request_url: str) -> MediaMetadata:
         if not isinstance(data, dict):
-            raise ValueError("yt-dlp returned an unexpected metadata structure.")
+            raise TypeError("yt-dlp returned an unexpected metadata structure.")
         raw_entries = data.get("entries")
         entries: list[MetadataEntry] = []
         is_playlist = data.get("_type") in {"playlist", "multi_video"}
@@ -312,8 +336,8 @@ class MediaMetadata:
             is_playlist=is_playlist,
             playlist_count=count,
             formats=formats,
-            subtitle_languages=tuple(str(k) for k in subtitles.keys()) if isinstance(subtitles, dict) else (),
-            automatic_caption_languages=tuple(str(k) for k in automatic.keys()) if isinstance(automatic, dict) else (),
+            subtitle_languages=tuple(str(k) for k in subtitles) if isinstance(subtitles, dict) else (),
+            automatic_caption_languages=tuple(str(k) for k in automatic) if isinstance(automatic, dict) else (),
             entries=tuple(entries),
             live_status=_safe_str(data.get("live_status")),
             age_limit=_safe_int(data.get("age_limit")),
@@ -335,14 +359,61 @@ class MetadataExtractor(QObject):
         self._pm = process_manager
         self._ytdlp = ytdlp
         self._requests: dict[str, str] = {}     # request_id -> process key
+        self._cancelled: set[str] = set()
+        self._cache: dict[str, tuple[float, MediaMetadata]] = {}
 
-    def extract(self, url: str, context: BuildContext, *, timeout_ms: int = 120_000) -> str | None:
+    def clear_cache(self) -> None:
+        self._cache.clear()
+
+    def cached_for(self, url: str) -> MediaMetadata | None:
+        """Return a fresh cached inspection for ``url`` if one exists."""
+
+        entry = self._cache.get(url.strip())
+        if entry is None:
+            return None
+        saved_at, metadata = entry
+        if time.monotonic() - saved_at > _METADATA_CACHE_TTL_SECONDS:
+            self._cache.pop(url.strip(), None)
+            return None
+        return metadata
+
+    def _remember(self, url: str, metadata: MediaMetadata) -> None:
+        key = url.strip()
+        self._cache.pop(key, None)
+        self._cache[key] = (time.monotonic(), metadata)
+        while len(self._cache) > _METADATA_CACHE_MAX_ENTRIES:
+            oldest = next(iter(self._cache))
+            self._cache.pop(oldest, None)
+
+    def extract(
+        self,
+        url: str,
+        context: BuildContext,
+        *,
+        timeout_ms: int = 120_000,
+        force_refresh: bool = False,
+    ) -> str | None:
         """Start metadata inspection. Returns a request id, or emits failed."""
 
         request_id = uuid.uuid4().hex
+        normalized_url = url.strip()
+        if not force_refresh:
+            cached = self.cached_for(normalized_url)
+            if cached is not None:
+                # Replay a cached inspection asynchronously so callers can set
+                # their request id before signals arrive, matching process flow.
+                def emit_cached() -> None:
+                    if request_id in self._cancelled:
+                        self._cancelled.discard(request_id)
+                        return
+                    self.started.emit(request_id, normalized_url)
+                    self.finished.emit(request_id, cached)
+
+                QTimer.singleShot(0, emit_cached)
+                return request_id
         try:
             program = self._ytdlp.program()
-        except Exception as exc:
+        except (YtdlStudioError, OSError, RuntimeError, ValueError, TypeError) as exc:
             self.failed.emit(request_id, classify_error(str(exc)))
             return None
         key = f"metadata:{request_id}"
@@ -352,7 +423,7 @@ class MetadataExtractor(QObject):
         state = {"chars": 0, "aborted": False}
         try:
             proc = self._pm.start(key, program, args, timeout_ms=timeout_ms)
-        except Exception as exc:
+        except (YtdlStudioError, OSError, RuntimeError, ValueError, TypeError) as exc:
             error = ErrorInfo(
                 code="engine_start_failed", title="Could not start yt-dlp",
                 message="Metadata inspection could not start.",
@@ -380,6 +451,9 @@ class MetadataExtractor(QObject):
 
         def on_finished(code: int, status: str) -> None:
             self._requests.pop(request_id, None)
+            if request_id in self._cancelled:
+                self._cancelled.discard(request_id)
+                return
             timed_out = bool(proc.timed_out)
             if state["aborted"]:
                 self.failed.emit(
@@ -405,6 +479,7 @@ class MetadataExtractor(QObject):
             try:
                 data = _load_json_output(stdout_text)
                 metadata = MediaMetadata.from_ytdlp(data, url)
+                self._remember(normalized_url, metadata)
             except (ValueError, TypeError, json.JSONDecodeError) as exc:
                 logger.warning("Metadata JSON parse failed: %s", exc, extra={"task_id": request_id})
                 detail = (stderr_text or stdout_text)[-1500:]
@@ -426,6 +501,7 @@ class MetadataExtractor(QObject):
         return request_id
 
     def cancel(self, request_id: str) -> None:
+        self._cancelled.add(request_id)
         key = self._requests.pop(request_id, None)
         if key:
             self._pm.terminate(key, grace_ms=1000)
@@ -448,5 +524,5 @@ def _load_json_output(text: str) -> dict[str, Any]:
             raise
         data = json.loads(cleaned[start : end + 1])
     if not isinstance(data, dict):
-        raise ValueError("Expected a JSON object from yt-dlp.")
+        raise TypeError("Expected a JSON object from yt-dlp.")
     return data

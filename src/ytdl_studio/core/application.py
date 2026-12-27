@@ -32,7 +32,11 @@ from ytdl_studio.services.ffmpeg_service import FFmpegService
 from ytdl_studio.services.settings_service import SettingsService
 from ytdl_studio.services.thumbnail_service import ThumbnailService
 from ytdl_studio.services.update_service import UpdateService, YTDlp_RELEASES_PAGE
-from ytdl_studio.utils.logging_setup import configure_logging, get_log_path, set_log_level
+from ytdl_studio.utils.logging_setup import (
+    configure_logging,
+    get_log_path,
+    set_log_level,
+)
 from ytdl_studio.utils.paths import AppPaths
 
 logger = logging.getLogger(__name__)
@@ -118,11 +122,18 @@ class ApplicationContext(QObject):
             set_log_level(self.settings.get_str("logging.level", "INFO"))
         elif key == "engine.ytdlp_path":
             self.ytdlp.set_configured_path(self.settings.get_str("engine.ytdlp_path"))
+            self.metadata_extractor.clear_cache()
         elif key in {"engine.ffmpeg_path", "engine.ffprobe_path"}:
             self.ffmpeg.refresh(
                 self.settings.get_str("engine.ffmpeg_path"),
                 self.settings.get_str("engine.ffprobe_path"),
             )
+        elif key == "advanced.values":
+            # Network, authentication, cookie, and extractor settings affect
+            # which formats are visible; cached inspections may be stale.
+            self.metadata_extractor.clear_cache()
+        elif key == "engine.ignore_config":
+            self.metadata_extractor.clear_cache()
         elif key == "download.directory":
             directory = Path(self.settings.get_str("download.directory")).expanduser()
             try:
@@ -175,11 +186,16 @@ class ApplicationContext(QObject):
             self.events.notification.emit("error", "yt-dlp update failed", message[:240] or "See the log for details.")
 
     # --------------------------------------------------------- metadata helpers
-    def start_metadata_extraction(self, url: str) -> str | None:
-        """Start an async metadata inspection using current network/auth settings."""
+    def start_metadata_extraction(self, url: str, *, force_refresh: bool = False) -> str | None:
+        """Start an async metadata inspection using current network/auth settings.
+
+        Completed inspections are cached per URL for a short period unless
+        ``force_refresh`` is set, avoiding repeated yt-dlp calls while a user
+        edits output options.
+        """
 
         context = self.downloads.build_context()
-        return self.metadata_extractor.extract(url, context)
+        return self.metadata_extractor.extract(url, context, force_refresh=force_refresh)
 
     # --------------------------------------------------------------- diagnostics
     def diagnostics(self) -> dict[str, Any]:

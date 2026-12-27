@@ -118,7 +118,7 @@ class MediaCard(QFrame):
         actions.addWidget(remove_button)
         layout.addLayout(actions)
 
-    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:  # noqa: N802
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
         self._on_open()
         super().mouseDoubleClickEvent(event)
 
@@ -230,7 +230,7 @@ class LibraryPage(QWidget):
     def on_show(self) -> None:
         self.refresh()
 
-    def resizeEvent(self, event) -> None:  # noqa: N802
+    def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         cols = self._preferred_columns()
         if cols != self._columns and self._tasks:
@@ -305,10 +305,10 @@ class LibraryPage(QWidget):
         for index, task in enumerate(self._tasks):
             card = MediaCard(
                 self._app, self._theme, task,
-                on_open=lambda t=task: self._open_file(t),
-                on_folder=lambda t=task: self._open_folder(t),
-                on_details=lambda t=task: self.details_requested.emit(t.id),
-                on_remove=lambda t=task: self._remove(t),
+                on_open=lambda _checked=False, t=task: self._open_file(t),
+                on_folder=lambda _checked=False, t=task: self._open_folder(t),
+                on_details=lambda _checked=False, t=task: self.details_requested.emit(t.id),
+                on_remove=lambda _checked=False, t=task: self._remove(t),
             )
             self.grid.addWidget(card, index // cols, index % cols, Qt.AlignmentFlag.AlignTop)
 

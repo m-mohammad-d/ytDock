@@ -13,14 +13,14 @@ APP_SLUG = "ytdl-studio"
 APP_VERSION = "1.0.0"
 APP_ORG = "YTDL Studio"
 APP_DESCRIPTION = "A polished desktop front-end for yt-dlp"
-APP_URL = "https://github.com/ytdl-studio/ytdl-studio"
+APP_URL = "https://github.com/m-mohammad-d/ytDock"
 
 # Environment variable used by tests and portable installs to redirect all
 # writable application data to an isolated directory.
 DATA_DIR_ENV = "YTDL_STUDIO_DATA_DIR"
 
 DEFAULT_OUTPUT_TEMPLATE = "%(title)s [%(id)s].%(ext)s"
-DEFAULT_FORMAT = "bestvideo*+bestaudio/best"
+DEFAULT_FORMAT = "bv*+ba/b"
 DEFAULT_AUDIO_FORMAT = "mp3"
 DEFAULT_AUDIO_QUALITY = "0"
 SUPPORTED_AUDIO_FORMATS = ("mp3", "m4a", "flac", "wav", "opus", "aac", "vorbis", "alac", "best")

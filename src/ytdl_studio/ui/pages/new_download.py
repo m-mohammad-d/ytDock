@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-from pathlib import Path
 
 from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
@@ -22,9 +21,9 @@ from PySide6.QtWidgets import (
     QScrollArea,
     QSizePolicy,
     QSpinBox,
-    QTabWidget,
     QTableWidget,
     QTableWidgetItem,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -37,52 +36,55 @@ from ytdl_studio.core.config import (
 )
 from ytdl_studio.core.exceptions import ValidationError, YtdlStudioError
 from ytdl_studio.downloads.format_selector import (
+    AUDIO_CODEC_CHOICES,
+    AUDIO_QUALITY_CHOICES,
+    CONTAINER_CHOICES,
+    FRAME_RATE_CHOICES,
+    VIDEO_CODEC_CHOICES,
+    FormatCatalog,
+    FormatChoice,
     FormatPreferences,
-    format_selector_for_format_id,
+    audio_quality_label,
+    build_format_catalog,
+    build_format_detail,
+    exact_format_selector,
+    normalize_audio_codec,
+    normalize_audio_quality,
+    normalize_frame_rate,
+    normalize_resolution,
+    normalize_video_codec,
+    resolution_label,
     supports_embedded_thumbnail,
 )
-from ytdl_studio.downloads.models import DownloadOptions, PlaylistOptions, SubtitleOptions
+from ytdl_studio.downloads.models import (
+    DownloadOptions,
+    PlaylistOptions,
+    SubtitleOptions,
+)
 from ytdl_studio.engine.error_classifier import ErrorInfo
 from ytdl_studio.engine.metadata_extractor import FormatInfo, MediaMetadata
 from ytdl_studio.ui.components.common import (
     Badge,
-    EmptyState,
+    CollapsibleSection,
     IconButton,
     IconTile,
     PageHeader,
     ThumbnailWidget,
     card,
-    hline,
     label,
 )
-from ytdl_studio.ui.desktop import copy_to_clipboard, open_local_path
+from ytdl_studio.ui.desktop import copy_to_clipboard
 from ytdl_studio.ui.theme import ThemeManager
-from ytdl_studio.utils.formatting import format_bytes, format_count, format_duration, truncate
+from ytdl_studio.utils.formatting import (
+    format_bytes,
+    format_count,
+    format_duration,
+)
 from ytdl_studio.utils.redaction import is_sensitive_argument_token
 from ytdl_studio.utils.validation import parse_argument_string, split_urls
 
 logger = logging.getLogger(__name__)
 
-_AUDIO_QUALITY_CHOICES = (
-    ("0", "0 — best"),
-    ("1", "1 — high"),
-    ("2", "2 — good"),
-    ("3", "3 — medium"),
-    ("4", "4"),
-    ("5", "5 — standard"),
-    ("6", "6"),
-    ("7", "7"),
-    ("8", "8"),
-    ("9", "9"),
-    ("10", "10 — worst"),
-)
-_PRESETS: tuple[tuple[str, str], ...] = (
-    ("best", "Best quality"),
-    ("1080", "1080p"),
-    ("720", "720p"),
-    ("audio", "Audio only"),
-    ("custom", "Custom"),
-)
 _FORMAT_TOKEN_HINT = "%(title)s · %(id)s · %(ext)s · %(uploader)s · %(upload_date)s · %(resolution)s · %(playlist_index)s"
 
 
@@ -97,19 +99,34 @@ class NewDownloadPage(QWidget):
         self._metadata_url = ""
         self._inspect_request_id: str | None = None
         self._inspection_url = ""
+        self._last_inspection_error: ErrorInfo | None = None
         self._valid_urls: list[str] = []
         self._invalid_urls: list[str] = []
         self._preset = "best"
+        self._quality_key = "best"
+        self._preferred_quality_key = "best"
+        self._quality_user_selected = False
+        self._quality_fallback_message = ""
+        self._catalog = FormatCatalog()
+        self._resolution: int | None = None
+        self._resolution_buttons: dict[int | None, QPushButton] = {}
+        self._quality_buttons: dict[str, QPushButton] = {}
         self._busy = False
+        self._inspect_timer = QTimer(self)
+        self._inspect_timer.setSingleShot(True)
+        self._inspect_timer.setInterval(550)
+        self._inspect_timer.timeout.connect(self._auto_inspect)
         self._preview_timer = QTimer(self)
         self._preview_timer.setSingleShot(True)
         self._preview_timer.setInterval(120)
         self._preview_timer.timeout.connect(self._update_preview)
         self._build()
         self._connect_signals()
-        self._apply_preset("best")
+        self._load_quality_defaults()
+        self._apply_enabled_state()
         self._refresh_ffmpeg_state()
         self._update_url_state()
+        self._update_quality_summary()
         self._update_preview()
         self._theme.changed.connect(self._on_theme_changed)
 
@@ -227,11 +244,25 @@ class NewDownloadPage(QWidget):
         self.meta_error_icon = IconTile("alert_circle", self._theme, color_key="danger", tile_key="danger_soft", size=34, icon_size=17)
         err_layout.addWidget(self.meta_error_icon, 0, Qt.AlignmentFlag.AlignTop)
         err_text = QVBoxLayout()
-        err_text.setSpacing(2)
+        err_text.setSpacing(4)
         self.meta_error_title = label("Could not inspect link", "h3", wrap=True)
         self.meta_error_message = label("", "muted", wrap=True)
         err_text.addWidget(self.meta_error_title)
         err_text.addWidget(self.meta_error_message)
+        err_actions = QHBoxLayout()
+        err_actions.setSpacing(6)
+        self.meta_retry_button = IconButton("Retry", "refresh", self._theme, color_key="text", variant="secondary")
+        self.meta_retry_button.clicked.connect(self._retry_inspect)
+        self.meta_details_button = IconButton("Technical details", "info", self._theme, color_key="text_muted", variant="ghost")
+        self.meta_details_button.clicked.connect(self._toggle_meta_details)
+        err_actions.addWidget(self.meta_retry_button)
+        err_actions.addWidget(self.meta_details_button)
+        err_actions.addStretch(1)
+        err_text.addLayout(err_actions)
+        self.meta_error_detail = label("", "code_hint", wrap=True)
+        self.meta_error_detail.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.meta_error_detail.hide()
+        err_text.addWidget(self.meta_error_detail)
         err_layout.addLayout(err_text, 1)
         meta_layout.addWidget(self.meta_error)
 
@@ -347,71 +378,206 @@ class NewDownloadPage(QWidget):
         self._set_meta_state("idle")
         return frame
 
-    # ---------------------------------------------------------------- format card
     def _build_format_row(self) -> QWidget:
-        row_widget = QWidget()
-        row = QHBoxLayout(row_widget)
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(16)
+        container_widget = QWidget()
+        root = QVBoxLayout(container_widget)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(16)
 
         format_card = card()
         fl = QVBoxLayout(format_card)
         fl.setContentsMargins(18, 16, 18, 16)
-        fl.setSpacing(11)
-        fl.addWidget(label("Format & quality", "h2"))
-        fl.addWidget(label("Choose a preset or switch to Custom to enter any yt-dlp format selector. Separate video and audio streams are merged with FFmpeg.", "muted", wrap=True))
+        fl.setSpacing(12)
 
-        self.preset_group = QButtonGroup(self)
-        self.preset_group.setExclusive(True)
-        self.preset_buttons: dict[str, QPushButton] = {}
-        preset_row = QHBoxLayout()
-        preset_row.setSpacing(5)
-        for key, text in _PRESETS:
-            button = QPushButton(text)
-            button.setProperty("variant", "seg")
-            button.setCheckable(True)
-            button.setCursor(Qt.CursorShape.PointingHandCursor)
-            button.clicked.connect(lambda checked=False, k=key: self._on_preset_clicked(k))
-            self.preset_group.addButton(button)
-            self.preset_buttons[key] = button
-            preset_row.addWidget(button)
-        preset_row.addStretch(1)
-        fl.addLayout(preset_row)
+        head = QHBoxLayout()
+        head.setSpacing(11)
+        head.addWidget(IconTile("sliders", self._theme, color_key="accent", tile_key="accent_soft", size=36, icon_size=18))
+        title_col = QVBoxLayout()
+        title_col.setSpacing(1)
+        title_col.addWidget(label("Format & quality", "h2"))
+        title_col.addWidget(label(
+            "Available qualities are detected from the link itself. Pick what you want and YTDL Studio selects compatible streams automatically.",
+            "muted", wrap=True,
+        ))
+        head.addLayout(title_col, 1)
+        self.audio_only_check = QPushButton("Audio only")
+        self.audio_only_check.setProperty("variant", "seg")
+        self.audio_only_check.setCheckable(True)
+        self.audio_only_check.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.audio_only_check.setToolTip("Download the best audio stream without video. Audio extraction and conversion use FFmpeg.")
+        head.addWidget(self.audio_only_check, 0, Qt.AlignmentFlag.AlignTop)
+        fl.addLayout(head)
 
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(12)
-        grid.setVerticalSpacing(9)
-        grid.setColumnStretch(1, 1)
+        res_head = QHBoxLayout()
+        res_head.addWidget(label("Available quality", "field_label"))
+        self.quality_source_label = label(
+            "Paste a link to discover the resolutions and formats it actually offers.",
+            "faint", wrap=True,
+        )
+        res_head.addWidget(self.quality_source_label, 1)
+        fl.addLayout(res_head)
+
+        self.quality_placeholder = label(
+            "No media inspected yet. Enter a valid link — available qualities will load automatically.",
+            "muted", wrap=True,
+        )
+        fl.addWidget(self.quality_placeholder)
+
+        self.quality_loading = QFrame()
+        self.quality_loading.setProperty("role", "panel")
+        loading_layout = QHBoxLayout(self.quality_loading)
+        loading_layout.setContentsMargins(12, 10, 12, 10)
+        loading_layout.setSpacing(9)
+        loading_layout.addWidget(IconTile("refresh", self._theme, color_key="accent", tile_key="accent_soft", size=30, icon_size=15))
+        self.quality_loading_label = label("Loading available qualities from the link…", "muted", wrap=True)
+        loading_layout.addWidget(self.quality_loading_label, 1)
+        self.quality_loading.hide()
+        fl.addWidget(self.quality_loading)
+
+        self.quality_error_panel = QFrame()
+        self.quality_error_panel.setProperty("role", "banner")
+        self.quality_error_panel.setProperty("tone", "danger")
+        qerror_layout = QHBoxLayout(self.quality_error_panel)
+        qerror_layout.setContentsMargins(12, 10, 12, 10)
+        qerror_layout.setSpacing(9)
+        qerror_layout.addWidget(IconTile("alert_circle", self._theme, color_key="danger", tile_key="danger_soft", size=30, icon_size=15), 0, Qt.AlignmentFlag.AlignTop)
+        qerror_text = QVBoxLayout()
+        qerror_text.setSpacing(2)
+        self.quality_error_title = label("Could not load available formats", "h3", wrap=True)
+        self.quality_error_message = label("", "muted", wrap=True)
+        qerror_text.addWidget(self.quality_error_title)
+        qerror_text.addWidget(self.quality_error_message)
+        qerror_layout.addLayout(qerror_text, 1)
+        self.quality_retry_button = IconButton("Retry", "refresh", self._theme, color_key="text", variant="secondary")
+        self.quality_retry_button.clicked.connect(self._retry_inspect)
+        qerror_layout.addWidget(self.quality_retry_button, 0, Qt.AlignmentFlag.AlignTop)
+        self.quality_error_panel.hide()
+        fl.addWidget(self.quality_error_panel)
+
+        self.resolution_container = QWidget()
+        resolution_container_layout = QVBoxLayout(self.resolution_container)
+        resolution_container_layout.setContentsMargins(0, 0, 0, 0)
+        resolution_container_layout.setSpacing(8)
+        self.resolution_group = QButtonGroup(self)
+        self.resolution_group.setExclusive(True)
+        self.resolution_buttons: dict[int | None, QPushButton] = {}
+        self.resolution_grid = QGridLayout()
+        self.resolution_grid.setHorizontalSpacing(8)
+        self.resolution_grid.setVerticalSpacing(8)
+        resolution_container_layout.addLayout(self.resolution_grid)
+        self.resolution_container.hide()
+        fl.addWidget(self.resolution_container)
+
+        self.other_formats_container = QWidget()
+        other_layout = QVBoxLayout(self.other_formats_container)
+        other_layout.setContentsMargins(0, 0, 0, 0)
+        other_layout.setSpacing(4)
+        other_layout.addWidget(label("Other available formats", "field_label"))
+        self.other_format_combo = self._combo([])
+        self.other_format_combo.setToolTip(
+            "Specific streams reported by yt-dlp, including alternate codecs, frame rates and duplicate resolutions."
+        )
+        other_layout.addWidget(self.other_format_combo)
+        self.other_format_detail = label("", "faint", wrap=True)
+        other_layout.addWidget(self.other_format_detail)
+        self.other_formats_container.hide()
+        fl.addWidget(self.other_formats_container)
+
+        controls_grid = QGridLayout()
+        controls_grid.setHorizontalSpacing(12)
+        controls_grid.setVerticalSpacing(10)
+        for column in range(3):
+            controls_grid.setColumnStretch(column, 1)
+
+        self.frame_rate_combo = self._combo([
+            ("" if value is None else str(value), text) for value, text in FRAME_RATE_CHOICES
+        ])
+        self.video_codec_combo = self._combo(list(VIDEO_CODEC_CHOICES))
+        self.container_combo = self._combo(list(CONTAINER_CHOICES))
+        self.audio_quality = self._combo(list(AUDIO_QUALITY_CHOICES))
+        self.audio_codec_combo = self._combo(list(AUDIO_CODEC_CHOICES))
+
+        self._add_quality_field(
+            controls_grid, 0, 0, "Frame rate", self.frame_rate_combo,
+            "Maximum frame rate. Auto accepts any rate; the best stream at or below the limit is preferred.",
+        )
+        self._add_quality_field(
+            controls_grid, 0, 1, "Video codec", self.video_codec_combo,
+            "Prefer streams encoded with this codec. If it is unavailable, yt-dlp falls back to the best available codec. Selecting a codec never transcodes the video.",
+        )
+        self._add_quality_field(
+            controls_grid, 0, 2, "Container", self.container_combo,
+            "Output container used when separate video and audio streams are merged with FFmpeg. Auto lets yt-dlp choose; codecs are not re-encoded.",
+        )
+        self._add_quality_field(
+            controls_grid, 1, 0, "Audio quality", self.audio_quality,
+            "Audio bitrate ceiling for stream selection and extracted audio. Best Available keeps the source's highest quality.",
+        )
+        self._add_quality_field(
+            controls_grid, 1, 1, "Audio codec", self.audio_codec_combo,
+            "Prefer this audio codec when selecting an audio stream. No conversion is applied unless an extracted audio format is chosen below.",
+        )
+        fl.addLayout(controls_grid)
+        fl.addWidget(label(
+            "Codec and frame-rate choices prefer matching streams and fall back when unavailable — they do not transcode the download.",
+            "faint", wrap=True,
+        ))
+
+        self.quality_summary_panel = QFrame()
+        self.quality_summary_panel.setProperty("role", "panel")
+        summary_layout = QHBoxLayout(self.quality_summary_panel)
+        summary_layout.setContentsMargins(12, 10, 12, 10)
+        summary_layout.setSpacing(10)
+        summary_layout.addWidget(
+            IconTile("check_circle", self._theme, color_key="success", tile_key="success_soft", size=32, icon_size=16),
+            0, Qt.AlignmentFlag.AlignTop,
+        )
+        summary_text = QVBoxLayout()
+        summary_text.setSpacing(2)
+        summary_text.addWidget(label("Selected download configuration", "field_label"))
+        self.quality_summary = label("", "h3", wrap=True)
+        summary_text.addWidget(self.quality_summary)
+        self.quality_summary_detail = label("", "faint", wrap=True)
+        summary_text.addWidget(self.quality_summary_detail)
+        self.quality_warning = label("", "", wrap=True)
+        self.quality_warning.hide()
+        summary_text.addWidget(self.quality_warning)
+        summary_layout.addLayout(summary_text, 1)
+        fl.addWidget(self.quality_summary_panel)
+
+        self.advanced_section = CollapsibleSection(
+            "Advanced format options", self._theme,
+            subtitle="Power-user overrides. Leave these empty or on their defaults to use the quality controls above. Changes here take precedence over the visual controls.",
+            expanded=False,
+        )
+        agrid = QGridLayout()
+        agrid.setHorizontalSpacing(12)
+        agrid.setVerticalSpacing(9)
+        agrid.setColumnStretch(1, 1)
         self.custom_selector = QLineEdit()
         self.custom_selector.setProperty("mono", "true")
-        self.custom_selector.setPlaceholderText("bestvideo[height<=?1440]+bestaudio/best")
-        grid.addWidget(label("Custom selector", "field_label"), 0, 0)
-        grid.addWidget(self.custom_selector, 0, 1)
+        self.custom_selector.setPlaceholderText("Leave empty to use automatic selection")
+        self.custom_selector.setToolTip("Advanced: a custom yt-dlp -f format selector. Overrides the resolution and codec controls above when set.")
+        agrid.addWidget(label("Custom yt-dlp selector", "field_label"), 0, 0)
+        agrid.addWidget(self.custom_selector, 0, 1)
 
         self.format_sort = QLineEdit()
         self.format_sort.setProperty("mono", "true")
         self.format_sort.setPlaceholderText("res:1080,fps,br — optional yt-dlp -S sort fields")
-        grid.addWidget(label("Format sort (-S)", "field_label"), 1, 0)
-        grid.addWidget(self.format_sort, 1, 1)
+        self.format_sort.setToolTip("Advanced: passed to yt-dlp -S to fine-tune stream ordering without changing the selected format expression.")
+        agrid.addWidget(label("Format sort (-S)", "field_label"), 1, 0)
+        agrid.addWidget(self.format_sort, 1, 1)
 
-        self.merge_combo = self._combo([("", "Any (let yt-dlp decide)")] + [(c, c) for c in SUPPORTED_CONTAINERS])
-        grid.addWidget(label("Merge container", "field_label"), 2, 0)
-        grid.addWidget(self.merge_combo, 2, 1)
-        fl.addLayout(grid)
-
-        codec_row = QHBoxLayout()
-        codec_row.setSpacing(10)
-        self.video_codec_combo = self._combo([("", "Any"), ("h264", "H.264 / AVC"), ("vp9", "VP9"), ("av1", "AV1"), ("h265", "H.265 / HEVC")])
-        self.audio_codec_combo = self._combo([("", "Any"), ("aac", "AAC"), ("mp3", "MP3"), ("opus", "Opus"), ("vorbis", "Vorbis")])
-        for title, combo in (("Preferred video codec", self.video_codec_combo), ("Preferred audio codec", self.audio_codec_combo)):
-            holder = QVBoxLayout()
-            holder.setSpacing(4)
-            holder.addWidget(label(title, "field_label"))
-            holder.addWidget(combo)
-            codec_row.addLayout(holder, 1)
-        fl.addLayout(codec_row)
-        codec_hint = label("Codec preferences apply to presets that select video, and fall back to the best available stream when unavailable. For exact control, use Custom, format sort, or Advanced Options → Format Selection.", "faint", wrap=True)
-        fl.addWidget(codec_hint)
+        self.merge_combo = self._combo([("", "Use the Container control")] + [(c, c.upper()) for c in SUPPORTED_CONTAINERS])
+        self.merge_combo.setToolTip("Advanced: overrides the Container control when merging separate video and audio streams.")
+        agrid.addWidget(label("Custom merge container", "field_label"), 2, 0)
+        agrid.addWidget(self.merge_combo, 2, 1)
+        self.advanced_section.body_layout.addLayout(agrid)
+        self.advanced_section.body_layout.addWidget(label("Generated selector (read-only)", "field_label"))
+        self.effective_selector_label = label("", "code_hint", wrap=True)
+        self.effective_selector_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.advanced_section.body_layout.addWidget(self.effective_selector_label)
+        fl.addWidget(self.advanced_section)
 
         # Output card
         output_card = card()
@@ -443,9 +609,22 @@ class NewDownloadPage(QWidget):
         ol.addWidget(label("Leave a field empty to fall back to the configured default. Use Advanced Options for global post-processing and naming flags.", "faint", wrap=True))
         ol.addStretch(1)
 
-        row.addWidget(format_card, 3)
-        row.addWidget(output_card, 2)
-        return row_widget
+        root.addWidget(format_card)
+        root.addWidget(output_card)
+        return container_widget
+
+    def _add_quality_field(
+        self, grid: QGridLayout, row: int, column: int, title: str, combo: QComboBox, tooltip: str,
+    ) -> None:
+        holder = QVBoxLayout()
+        holder.setSpacing(4)
+        field_label = label(title, "field_label")
+        field_label.setToolTip(tooltip)
+        combo.setToolTip(tooltip)
+        holder.addWidget(field_label)
+        holder.addWidget(combo)
+        grid.addLayout(holder, row, column)
+
 
     # ----------------------------------------------------------------- audio row
     def _build_audio_row(self) -> QWidget:
@@ -460,23 +639,18 @@ class NewDownloadPage(QWidget):
         al.setSpacing(10)
         head = QHBoxLayout()
         head.addWidget(IconTile("music", self._theme, color_key="purple", tile_key="purple_soft", size=32, icon_size=16))
-        head.addWidget(label("Audio & post-processing", "h2"), 1)
+        head.addWidget(label("Audio extraction & post-processing", "h2"), 1)
         al.addLayout(head)
-        self.audio_only_check = QCheckBox("Extract audio only (skip video)")
-        al.addWidget(self.audio_only_check)
+        al.addWidget(label("Enable “Audio only” in Format & quality to extract and optionally convert the soundtrack.", "faint", wrap=True))
         agrid = QGridLayout()
         agrid.setHorizontalSpacing(12)
         agrid.setVerticalSpacing(9)
         agrid.setColumnStretch(1, 1)
-        self.audio_format = self._combo([(fmt, fmt.upper() if fmt != "best" else "Best available (no conversion)") for fmt in SUPPORTED_AUDIO_FORMATS])
-        self.audio_format.setCurrentIndex(self.audio_format.findData(self._app.settings.get_str("download.audio_format", "mp3")) if self.audio_format.findData(self._app.settings.get_str("download.audio_format", "mp3")) >= 0 else 0)
-        self.audio_quality = self._combo([(value, text) for value, text in _AUDIO_QUALITY_CHOICES])
-        quality_default = self._app.settings.get_str("download.audio_quality", "0")
-        self.audio_quality.setCurrentIndex(max(0, self.audio_quality.findData(quality_default)))
-        agrid.addWidget(label("Audio format", "field_label"), 0, 0)
+        self.audio_format = self._combo([(fmt, fmt.upper() if fmt != "best" else "Keep original (no conversion)") for fmt in SUPPORTED_AUDIO_FORMATS])
+        self.audio_format.setCurrentIndex(max(self.audio_format.findData(self._app.settings.get_str("download.audio_format", "mp3")), 0))
+        self.audio_format.setToolTip("Target format only when extracting audio. Choosing an audio codec in Format & quality prefers a stream and does not convert it.")
+        agrid.addWidget(label("Extracted audio format", "field_label"), 0, 0)
         agrid.addWidget(self.audio_format, 0, 1)
-        agrid.addWidget(label("Audio quality", "field_label"), 1, 0)
-        agrid.addWidget(self.audio_quality, 1, 1)
         al.addLayout(agrid)
         self.audio_hint = label("", "faint", wrap=True)
         al.addWidget(self.audio_hint)
@@ -701,16 +875,19 @@ class NewDownloadPage(QWidget):
     # ------------------------------------------------------------------- signals
     def _connect_signals(self) -> None:
         self.url_edit.textChanged.connect(self._on_url_changed)
-        self.custom_selector.textChanged.connect(self._schedule_preview)
+        self.custom_selector.textChanged.connect(self._on_quality_changed)
         self.format_sort.textChanged.connect(self._schedule_preview)
-        self.merge_combo.currentIndexChanged.connect(self._schedule_preview)
-        self.video_codec_combo.currentIndexChanged.connect(self._schedule_preview)
-        self.audio_codec_combo.currentIndexChanged.connect(self._schedule_preview)
+        self.merge_combo.currentIndexChanged.connect(self._on_quality_changed)
+        self.container_combo.currentIndexChanged.connect(self._on_quality_changed)
+        self.frame_rate_combo.currentIndexChanged.connect(self._on_quality_changed)
+        self.video_codec_combo.currentIndexChanged.connect(self._on_quality_changed)
+        self.audio_codec_combo.currentIndexChanged.connect(self._on_quality_changed)
         self.output_dir.textChanged.connect(self._schedule_preview)
         self.output_template.textChanged.connect(self._schedule_preview)
         self.audio_format.currentIndexChanged.connect(self._on_audio_changed)
         self.audio_quality.currentIndexChanged.connect(self._on_audio_changed)
         self.audio_only_check.toggled.connect(self._on_audio_only_toggled)
+        self.other_format_combo.currentIndexChanged.connect(self._on_other_format_changed)
         self.embed_thumbnail_check.toggled.connect(self._schedule_preview)
         self.embed_metadata_check.toggled.connect(self._schedule_preview)
         self.write_thumbnail_check.toggled.connect(self._schedule_preview)
@@ -744,36 +921,344 @@ class NewDownloadPage(QWidget):
         self._app.metadata_extractor.failed.connect(self._on_metadata_failed)
         self._app.ffmpeg.changed.connect(self._refresh_ffmpeg_state)
         self._app.events.settings_changed.connect(self._on_settings_changed)
-        self._app.events.engine_changed.connect(self._update_preview)
+        self._app.events.engine_changed.connect(self._on_engine_changed)
 
-    # -------------------------------------------------------------------- preset
-    def _on_preset_clicked(self, key: str) -> None:
-        self._apply_preset(key)
+    # ------------------------------------------------------------------ quality
+    def _load_quality_defaults(self) -> None:
+        settings = self._app.settings
+        preferred = normalize_resolution(settings.get_str("download.quality", "Best available"))
+        self._preferred_quality_key = f"height:{preferred}" if preferred else "best"
+        self._quality_key = "best"
+        frame_rate = normalize_frame_rate(settings.get_str("download.frame_rate", ""))
+        self._set_combo_data(self.frame_rate_combo, "" if frame_rate is None else str(frame_rate))
+        self._set_combo_data(
+            self.video_codec_combo, normalize_video_codec(settings.get_str("download.video_codec", ""))
+        )
+        self._set_combo_data(
+            self.audio_codec_combo, normalize_audio_codec(settings.get_str("download.audio_codec", ""))
+        )
+        container = settings.get_str("download.container", "").strip().lower()
+        self._set_combo_data(
+            self.container_combo, container if container in {"mp4", "mkv", "webm"} else ""
+        )
+        raw_quality = settings.get_str("download.audio_quality", "0")
+        quality_value = raw_quality.strip().lower()
+        if self.audio_quality.findData(quality_value) < 0:
+            quality_value = normalize_audio_quality(raw_quality) or "0"
+        self._set_combo_data(self.audio_quality, quality_value)
+
+    def _set_combo_data(self, combo: QComboBox, value: str) -> None:
+        index = combo.findData(value)
+        combo.setCurrentIndex(max(index, 0))
+
+    def _clear_quality_buttons(self) -> None:
+        for button in list(self._quality_buttons.values()):
+            self.resolution_group.removeButton(button)
+            button.deleteLater()
+        self._quality_buttons.clear()
+        self.resolution_buttons.clear()
+        while self.resolution_grid.count():
+            item = self.resolution_grid.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+
+    def _key_label(self, key: str) -> str:
+        if key == "best":
+            return "Best Available"
+        if key == "audio":
+            return "Audio only"
+        if key.startswith("height:"):
+            height = normalize_resolution(key.split(":", 1)[1])
+            return resolution_label(height)
+        if key.startswith("format:"):
+            choice = self._catalog.choice_for_key(key)
+            return choice.label if choice else f"Format {key.split(':', 1)[1]}"
+        return key
+
+    def _render_catalog(self, catalog: FormatCatalog, *, notify_fallback: bool = False) -> None:
+        old_key = self._quality_key
+        old_choice = self._catalog.choice_for_key(old_key)
+        old_label = old_choice.label if old_choice is not None else self._key_label(old_key)
+        self._catalog = catalog
+        self._clear_quality_buttons()
+
+        self.other_format_combo.blockSignals(True)
+        self.other_format_combo.clear()
+        if not catalog.is_empty:
+            self.other_format_combo.addItem("Choose a specific format (optional)", "")
+            for choice in catalog.other_choices:
+                label = f"{choice.label} — {choice.detail}" if choice.detail else choice.label
+                self.other_format_combo.addItem(label, choice.key)
+        self.other_format_combo.blockSignals(False)
+        self.other_format_detail.setText("")
+
+        if catalog.is_empty:
+            self.resolution_container.hide()
+            self.other_formats_container.hide()
+            self.quality_placeholder.show()
+            self._update_quality_summary()
+            return
+
+        old_exists = catalog.choice_for_key(old_key) is not None
+        target_key = old_key if old_exists else None
+        fell_back = False
+        if (
+            not self._quality_user_selected
+            and self._preferred_quality_key != "best"
+            and catalog.choice_for_key(self._preferred_quality_key) is not None
+        ):
+            # Honour the configured preferred resolution when the user has
+            # not made an explicit selection on this link.
+            target_key = self._preferred_quality_key
+        if target_key is None:
+            target_key = catalog.default_choice.key if catalog.default_choice is not None else "best"
+            fell_back = bool(old_key and old_key != "best" and not old_exists)
+
+        primary = [c for c in catalog.choices if c.category in {"best", "video", "audio"}]
+        columns = 5
+        for index, choice in enumerate(primary):
+            text = self._choice_button_text(choice)
+            button = QPushButton(text)
+            button.setProperty("variant", "quality")
+            button.setCheckable(True)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            button.setAccessibleName(f"Quality {choice.label}")
+            tip = f"{choice.label}: {choice.detail}" if choice.detail else choice.label
+            button.setToolTip(tip)
+            button.clicked.connect(lambda checked=False, k=choice.key: self._on_quality_button_clicked(k))
+            self.resolution_group.addButton(button)
+            self._quality_buttons[choice.key] = button
+            if choice.category == "video" and choice.height:
+                self.resolution_buttons[choice.height] = button
+            elif choice.category == "best":
+                self.resolution_buttons[None] = button
+            self.resolution_grid.addWidget(button, index // columns, index % columns)
+        for column in range(columns):
+            self.resolution_grid.setColumnStretch(column, 1)
+
+        self.quality_placeholder.hide()
+        self.quality_loading.hide()
+        self.quality_error_panel.hide()
+        self.resolution_container.show()
+        self.other_formats_container.setVisible(bool(catalog.other_choices))
+        heights = ", ".join(f"{height}p" for height in catalog.available_heights)
+        format_count = len(catalog.other_choices)
+        source = f"{format_count} format{'s' if format_count != 1 else ''} detected"
+        if heights:
+            source += f" · resolutions offered: {heights}"
+        elif catalog.audio_choice is not None:
+            source += " · audio only source"
+        self.quality_source_label.setText(source)
+
+        self._select_quality_key(target_key, user=False, update=False)
+        if fell_back:
+            message = f"{old_label} is not available for this link. Switched to Best Available."
+            self._quality_fallback_message = message
+            if notify_fallback:
+                self.action_status.setText(message)
+                self._app.events.notification.emit("info", "Quality selection updated", message)
+        elif notify_fallback:
+            self._quality_fallback_message = ""
+        self._apply_enabled_state()
+        self._update_quality_summary()
+
+    def _choice_button_text(self, choice: FormatChoice) -> str:
+        if choice.category == "audio":
+            primary = "Audio only"
+        elif choice.category == "best":
+            primary = "Best available"
+        else:
+            primary = choice.label
+        secondary_parts: list[str] = []
+        if choice.category != "video" and choice.height:
+            secondary_parts.append(f"{choice.height}p")
+        if choice.fps:
+            secondary_parts.append(f"{choice.fps:g} FPS")
+        codecs = build_format_detail(vcodec=choice.vcodec, acodec=choice.acodec)
+        if codecs:
+            secondary_parts.append(codecs)
+        if choice.dynamic_range and choice.dynamic_range.lower() not in {"sdr", "none"}:
+            secondary_parts.append(choice.dynamic_range)
+        if choice.ext:
+            secondary_parts.append(choice.ext.upper())
+        if choice.filesize:
+            secondary_parts.append(format_bytes(choice.filesize))
+        elif choice.bitrate:
+            secondary_parts.append(f"{choice.bitrate:.0f} kbps")
+        if secondary_parts:
+            return f"{primary}\n{' · '.join(secondary_parts)}"
+        return primary
+
+    def _select_quality_key(self, key: str, *, user: bool = False, update: bool = True) -> None:
+        if self._catalog.choices and self._catalog.choice_for_key(key) is None:
+            key = "best"
+        choice = self._catalog.choice_for_key(key)
+        self._quality_key = key
+        if key == "best":
+            self._resolution = None
+        elif key.startswith("height:"):
+            self._resolution = normalize_resolution(key.split(":", 1)[1])
+        elif choice is not None and choice.category == "video":
+            self._resolution = choice.height
+        else:
+            self._resolution = None
+
+        self.resolution_group.setExclusive(False)
+        for candidate, button in self._quality_buttons.items():
+            button.blockSignals(True)
+            button.setChecked(candidate == key)
+            button.blockSignals(False)
+        self.resolution_group.setExclusive(True)
+
+        self.other_format_combo.blockSignals(True)
+        if key.startswith("format:"):
+            index = self.other_format_combo.findData(key)
+            self.other_format_combo.setCurrentIndex(max(index, 0))
+            self.other_format_detail.setText(choice.detail if choice is not None else "")
+        else:
+            self.other_format_combo.setCurrentIndex(0)
+            self.other_format_detail.setText("")
+        self.other_format_combo.blockSignals(False)
+
+        audio_wanted = key == "audio" or bool(choice is not None and choice.media_kind == "audio_only")
+        if self.audio_only_check.isChecked() != audio_wanted:
+            self.audio_only_check.blockSignals(True)
+            self.audio_only_check.setChecked(audio_wanted)
+            self.audio_only_check.blockSignals(False)
+        if user:
+            self._quality_user_selected = True
+            self._quality_fallback_message = ""
+        if update:
+            self._apply_enabled_state()
+            self._update_quality_summary()
+            self._schedule_preview()
+
+    def _select_resolution_button(self, height: int | None) -> None:
+        normalized = normalize_resolution(height)
+        key = "best" if normalized is None else f"height:{normalized}"
+        self._select_quality_key(key, user=False, update=False)
+        self._resolution = normalized
+
+    def _selected_resolution(self) -> int | None:
+        if self._quality_key.startswith("height:"):
+            return normalize_resolution(self._quality_key.split(":", 1)[1])
+        choice = self._catalog.choice_for_key(self._quality_key)
+        if choice is not None and choice.category == "video":
+            return choice.height
+        return normalize_resolution(getattr(self, "_resolution", None)) if self._quality_key == "best" else None
+
+    def _on_resolution_clicked(self, height: int | None) -> None:
+        key = "best" if normalize_resolution(height) is None else f"height:{normalize_resolution(height)}"
+        self._select_quality_key(key, user=True, update=False)
+        self._on_quality_changed()
+
+    def _on_quality_button_clicked(self, key: str) -> None:
+        self._select_quality_key(key, user=True, update=False)
+        self._on_quality_changed()
+
+    def _on_other_format_changed(self, *_args) -> None:
+        key = str(self.other_format_combo.currentData() or "")
+        if not key:
+            if self._quality_key.startswith("format:"):
+                self._select_quality_key("best", user=True, update=False)
+                self._on_quality_changed()
+            return
+        self._select_quality_key(key, user=True, update=False)
+        self._on_quality_changed()
+
+    def _on_quality_changed(self, *_args) -> None:
+        if self.audio_only_check.isChecked():
+            self._preset = "audio"
+        elif self.custom_selector.text().strip() or self._quality_key.startswith("format:"):
+            self._preset = "custom"
+        elif self._quality_key.startswith("height:"):
+            self._preset = "resolution"
+        else:
+            self._preset = "best"
+        self._apply_enabled_state()
+        self._update_quality_summary()
+        self._schedule_preview()
+
+    def _update_quality_summary(self) -> None:
+        if not hasattr(self, "quality_summary"):
+            return
+        raw = self.raw_cli_check.isChecked()
+        choice = self._catalog.choice_for_key(self._quality_key)
+        loading = self._busy or self._inspect_request_id is not None
+        if raw:
+            summary = "Raw CLI mode"
+            detail = "Format options are ignored; the per-task arguments below are passed verbatim."
+        elif loading and self._metadata is None:
+            summary = "Loading available formats…"
+            detail = "Inspecting the link with yt-dlp. Choose Best available if you do not want to wait."
+        elif self._metadata is None:
+            if self._last_inspection_error is not None:
+                summary = "Format detection failed"
+                detail = "Use Retry above or adjust authentication/network settings, then inspect the link again."
+            else:
+                summary = self._key_label(self._quality_key)
+                detail = "Available qualities will load automatically from the link. Best Available works without inspection."
+        elif choice is not None:
+            summary = choice.label
+            detail = choice.detail or "Selected from the formats reported by yt-dlp."
+            if choice.category == "audio":
+                detail = f"{audio_quality_label(self.audio_quality.currentData())} · {detail}"
+        else:
+            summary = self._key_label(self._quality_key)
+            detail = "Selected format is not present in the latest inspection."
+        self.quality_summary.setText(summary)
+        self.quality_summary_detail.setText(detail)
+        if hasattr(self, "effective_selector_label"):
+            self.effective_selector_label.setText(self._current_selector())
+
+        warnings: list[str] = []
+        if self._quality_fallback_message:
+            warnings.append(self._quality_fallback_message)
+        if self.custom_selector.text().strip() and not raw:
+            warnings.append("The advanced custom selector overrides the visual quality choice.")
+        ffmpeg = self._app.ffmpeg.info.available
+        if not ffmpeg:
+            warnings.append(
+                "FFmpeg was not detected. Separate video and audio streams cannot be merged, so single-file formats are preferred."
+            )
+        if self._metadata is not None and choice is not None and choice.category in {"best", "video"}:
+            if self._metadata.formats and not any(fmt.has_audio for fmt in self._metadata.formats):
+                warnings.append("No audio stream was reported for this link; the result may be video-only.")
+            if choice.requires_ffmpeg and not ffmpeg:
+                warnings.append("This selection needs FFmpeg to merge separate streams; configure it in Settings → Dependencies.")
+        warning_text = " ".join(dict.fromkeys(warnings))
+        self.quality_warning.setText(warning_text)
+        self.quality_warning.setVisible(bool(warning_text))
+        self.quality_warning.setStyleSheet(f"color: {self._theme.color('warning')};")
 
     def _apply_preset(self, key: str) -> None:
-        if key not in self.preset_buttons:
-            key = "best"
-        self._preset = key
-        self.preset_buttons[key].setChecked(True)
-        wants_audio = key == "audio"
-        if self.audio_only_check.isChecked() != wants_audio:
-            self.audio_only_check.blockSignals(True)
-            self.audio_only_check.setChecked(wants_audio)
-            self.audio_only_check.blockSignals(False)
-        self.custom_selector.setEnabled(key == "custom" and not self.raw_cli_check.isChecked())
+        """Compatibility helper for the legacy preset vocabulary."""
+
+        if key == "audio":
+            self._select_quality_key("audio", user=True, update=False)
+        elif key == "best":
+            self._select_quality_key("best", user=True, update=False)
+        elif key in {"1080", "720"}:
+            height_key = f"height:{int(key)}"
+            if self._catalog.choice_for_key(height_key) is not None:
+                self._select_quality_key(height_key, user=True, update=False)
+            else:
+                self._select_quality_key("best", user=True, update=False)
+        elif key == "custom":
+            self.advanced_section.set_expanded(True)
         self._apply_enabled_state()
-        self._schedule_preview()
+        self._on_quality_changed()
 
     def _on_audio_only_toggled(self, checked: bool) -> None:
         if checked:
-            if self._preset != "audio":
-                self._preset = "audio"
-                self.preset_buttons["audio"].setChecked(True)
-        else:
-            if self._preset == "audio":
-                self._preset = "best"
-                self.preset_buttons["best"].setChecked(True)
+            self._select_quality_key("audio", user=True, update=False)
+        elif self._quality_key == "audio":
+            self._select_quality_key("best", user=True, update=False)
         self._apply_enabled_state()
+        self._update_audio_hint()
+        self._update_quality_summary()
         self._schedule_preview()
 
     def _on_auto_subs_toggled(self, checked: bool) -> None:
@@ -783,20 +1268,39 @@ class NewDownloadPage(QWidget):
 
     def _apply_enabled_state(self) -> None:
         raw = self.raw_cli_check.isChecked()
-        audio_only = self._preset == "audio"
+        audio_only = self.audio_only_check.isChecked() or self._quality_key == "audio"
         structured = not raw
-        for button in self.preset_buttons.values():
-            button.setEnabled(structured)
-        self.custom_selector.setEnabled(structured and self._preset == "custom")
-        self.audio_only_check.setEnabled(structured)
+        ffmpeg = self._app.ffmpeg.info.available
+        metadata_has_audio = True
+        if self._catalog.choices:
+            metadata_has_audio = self._catalog.audio_choice is not None
+        selected_choice = self._catalog.choice_for_key(self._quality_key)
+        for key, button in self._quality_buttons.items():
+            if key == "audio":
+                button.setEnabled(structured and (metadata_has_audio or not self._catalog.choices))
+            else:
+                button.setEnabled(structured and not audio_only)
+        self.resolution_container.setEnabled(structured and not audio_only)
+        self.other_formats_container.setEnabled(structured and not audio_only and bool(self._catalog.other_choices))
+        self.frame_rate_combo.setEnabled(structured and not audio_only)
+        self.video_codec_combo.setEnabled(structured and not audio_only)
+        self.container_combo.setEnabled(structured and not audio_only and ffmpeg)
+        self.audio_quality.setEnabled(structured)
+        self.audio_codec_combo.setEnabled(structured)
+        self.custom_selector.setEnabled(structured)
+        self.format_sort.setEnabled(structured)
+        self.merge_combo.setEnabled(structured and not audio_only and ffmpeg)
+        self.audio_only_check.setEnabled(
+            structured and (metadata_has_audio or not self._catalog.choices or selected_choice is not None and selected_choice.media_kind == "audio_only")
+        )
         self.audio_format.setEnabled(structured and audio_only)
-        self.audio_quality.setEnabled(structured and audio_only)
         self.embed_thumbnail_check.setEnabled(structured)
         self.extra_args.setEnabled(True)
         self._update_audio_hint()
 
     def _on_raw_toggled(self, checked: bool) -> None:
         self._apply_enabled_state()
+        self._update_quality_summary()
         self.raw_hint.setVisible(True)
         if checked:
             self.action_status.setText("Raw CLI mode: the arguments below are passed verbatim. Include the URL; the first link above labels the task.")
@@ -810,27 +1314,110 @@ class NewDownloadPage(QWidget):
             idx = self.audio_format.findData(self._app.settings.get_str(key))
             if idx >= 0 and not self.isVisible():
                 self.audio_format.setCurrentIndex(idx)
+        if not self.isVisible():
+            settings = self._app.settings
+            if key == "download.quality":
+                preferred = normalize_resolution(settings.get_str("download.quality", "Best available"))
+                self._preferred_quality_key = f"height:{preferred}" if preferred else "best"
+                if not self._quality_user_selected:
+                    target = (
+                        self._preferred_quality_key
+                        if self._catalog.choice_for_key(self._preferred_quality_key) is not None
+                        else "best"
+                    )
+                    self._select_quality_key(target, user=False, update=False)
+            elif key == "download.frame_rate":
+                self._set_combo_data(
+                    self.frame_rate_combo,
+                    "" if normalize_frame_rate(settings.get_str(key)) is None
+                    else str(normalize_frame_rate(settings.get_str(key))),
+                )
+            elif key == "download.video_codec":
+                self._set_combo_data(self.video_codec_combo, normalize_video_codec(settings.get_str(key)))
+            elif key == "download.audio_codec":
+                self._set_combo_data(self.audio_codec_combo, normalize_audio_codec(settings.get_str(key)))
+            elif key == "download.container":
+                container = settings.get_str(key).strip().lower()
+                self._set_combo_data(
+                    self.container_combo, container if container in {"mp4", "mkv", "webm"} else ""
+                )
+            elif key == "download.audio_quality":
+                raw_quality = settings.get_str(key, "0")
+                quality_value = raw_quality.strip().lower()
+                if self.audio_quality.findData(quality_value) < 0:
+                    quality_value = normalize_audio_quality(raw_quality) or "0"
+                self._set_combo_data(self.audio_quality, quality_value)
         self._refresh_ffmpeg_state()
+
+    def _on_engine_changed(self) -> None:
+        self._update_preview()
+        valid, _ = split_urls(self.url_edit.toPlainText())
+        current_url = valid[0] if len(valid) == 1 else ""
+        if (
+            current_url
+            and not self._busy
+            and self._inspect_request_id is None
+            and self._app.ytdlp.info.available
+            and (self._metadata is None or self._metadata_url != current_url)
+        ):
+            self._inspect_timer.start()
 
     def _on_url_changed(self) -> None:
         self._update_url_state()
-        text = self.url_edit.toPlainText()
-        if self._inspect_request_id is None and (self._metadata is not None or self.meta_error.isVisible()):
-            # Clear a stale preview (or error) as soon as the inspected link
-            # is replaced or removed.
+        self._inspect_timer.stop()
+        valid, _ = split_urls(self.url_edit.toPlainText())
+        current_url = valid[0] if len(valid) == 1 else ""
+        if self._inspect_request_id is not None and (
+            not current_url or current_url != self._inspection_url
+        ):
+            self._app.metadata_extractor.cancel(self._inspect_request_id)
+            self._inspect_request_id = None
+            self._set_busy(False)
+            self._set_meta_state("idle")
+            self._set_quality_loading(False)
+            self.quality_placeholder.show()
+            self._update_quality_summary()
+            self.meta_idle_text.setText(
+                "The link changed while inspecting. Formats will refresh automatically for the new link."
+            )
+        if self._metadata is not None or self._last_inspection_error is not None:
             shown_url = self._metadata_url or self._inspection_url
-            valid, _ = split_urls(text)
-            if not valid or (shown_url and valid[0] != shown_url):
+            if not current_url or not shown_url or current_url != shown_url:
                 self._clear_metadata()
-        if self._inspect_request_id is not None:
-            valid, _ = split_urls(text)
-            if not valid or valid[0] != self._inspection_url:
-                self._app.metadata_extractor.cancel(self._inspect_request_id)
-                self._inspect_request_id = None
-                self._set_busy(False)
-                self._set_meta_state("idle")
-                self.meta_idle_text.setText("The link changed while inspecting. Press “Inspect link” to fetch details for the new link.")
+        if (
+            current_url
+            and not self._inspect_request_id
+            and not self._busy
+            and self._app.ytdlp.info.available
+            and (self._metadata is None or self._metadata_url != current_url)
+        ):
+            self._inspect_timer.start()
         self._schedule_preview()
+
+    def _auto_inspect(self) -> None:
+        if self._busy or self._inspect_request_id is not None:
+            return
+        valid, _ = split_urls(self.url_edit.toPlainText())
+        if len(valid) != 1:
+            return
+        url = valid[0]
+        if self._metadata is not None and self._metadata_url == url:
+            return
+        if not self._app.ytdlp.info.available and not self._app.ytdlp.is_probing:
+            return
+        self._inspect(auto=True)
+
+    def _retry_inspect(self, checked: bool = False) -> None:
+        del checked
+        self._inspect_timer.stop()
+        if self._inspect_request_id is not None:
+            return
+        self._inspect(force_refresh=True)
+
+    def _toggle_meta_details(self) -> None:
+        visible = not self.meta_error_detail.isVisible()
+        self.meta_error_detail.setVisible(visible and bool(self.meta_error_detail.text()))
+        self.meta_details_button.setText("Hide details" if visible else "Technical details")
 
     @property
     def _metadata_error_active(self) -> bool:
@@ -875,32 +1462,140 @@ class NewDownloadPage(QWidget):
         self._busy = busy
         self.inspect_button.setEnabled((not busy) and len(self._valid_urls) == 1 and self._inspect_request_id is None)
         self.inspect_button.setText("Inspecting…" if busy else "Inspect link")
+        self.meta_retry_button.setEnabled(not busy)
+        self.quality_retry_button.setEnabled(not busy)
         self.add_button.setEnabled(not busy)
         self.start_first_button.setEnabled(not busy)
 
+    def _set_quality_loading(self, loading: bool) -> None:
+        self.quality_loading.setVisible(loading)
+        if loading:
+            self.quality_placeholder.hide()
+            self.quality_error_panel.hide()
+            self.resolution_container.hide()
+            self.other_formats_container.hide()
+            self.quality_source_label.setText("Checking the link for available resolutions and formats…")
+            self._update_quality_summary()
+
+    def _set_quality_error(self, title: str, message: str) -> None:
+        self.quality_loading.hide()
+        self.quality_placeholder.hide()
+        self.resolution_container.hide()
+        self.other_formats_container.hide()
+        self.quality_error_title.setText(title)
+        self.quality_error_message.setText(message)
+        self.quality_error_panel.show()
+        self.quality_source_label.setText("Format detection failed")
+        self._update_quality_summary()
+
+    def _apply_discovered_formats(self, meta: MediaMetadata) -> None:
+        if not meta.formats:
+            if meta.is_playlist or meta.entries:
+                # Flat playlist inspection intentionally omits per-video
+                # formats. Keep Best available active and let yt-dlp resolve
+                # each item's formats when the download starts.
+                ffmpeg = self._app.ffmpeg.info.available
+                fallback = FormatCatalog(choices=(
+                    FormatChoice(
+                        key="best",
+                        category="best",
+                        label="Best Available",
+                        selector="bv*+ba/b" if ffmpeg else "b/bv*",
+                        detail="Playlist — formats are selected for each item when downloading.",
+                        requires_ffmpeg=ffmpeg,
+                    ),
+                ))
+                self.quality_loading.hide()
+                self.quality_error_panel.hide()
+                self._last_inspection_error = None
+                self._render_catalog(fallback, notify_fallback=True)
+                self.quality_source_label.setText(
+                    "Playlist detected — per-item formats will be resolved during download."
+                )
+                return
+            self._render_catalog(FormatCatalog(), notify_fallback=False)
+            self._set_quality_error(
+                "No formats available",
+                "yt-dlp did not report any downloadable formats for this link. It may be restricted, "
+                "region-locked, DRM protected, or still processing. Retry or try another link.",
+            )
+            return
+        catalog = build_format_catalog(
+            meta.formats,
+            ffmpeg_available=self._app.ffmpeg.info.available,
+        )
+        self.quality_loading.hide()
+        self.quality_error_panel.hide()
+        self._last_inspection_error = None
+        self._render_catalog(catalog, notify_fallback=True)
+
     # --------------------------------------------------------------- inspection
-    def _inspect(self) -> None:
+    def _inspect(
+        self,
+        checked: bool = False,
+        *,
+        force_refresh: bool = False,
+        auto: bool = False,
+    ) -> None:
+        del checked
+        self._inspect_timer.stop()
         if self._inspect_request_id is not None:
             return
         if len(self._valid_urls) != 1:
-            self.action_status.setText("Enter exactly one valid link to inspect.")
+            if not auto:
+                self.action_status.setText("Enter exactly one valid link to inspect.")
             return
-        if not self._app.ytdlp.info.available:
-            self._set_meta_state("error")
-            self.meta_error_title.setText("yt-dlp is not available")
-            self.meta_error_message.setText(
-                self._app.ytdlp.info.error or "Configure the yt-dlp executable in Settings → Dependencies, then try again."
+        if not self._app.ytdlp.info.available and not self._app.ytdlp.is_probing:
+            detail = self._app.ytdlp.info.error or "No working yt-dlp executable is configured."
+            info = ErrorInfo(
+                code="ytdlp_missing",
+                title="yt-dlp is not available",
+                message="yt-dlp must be configured before available formats can be discovered.",
+                hint="Configure the yt-dlp executable in Settings → Dependencies, then retry.",
+                retryable=False,
+                detail=detail,
             )
-            self.meta_idle_text.setText("yt-dlp must be configured before links can be inspected.")
+            self._last_inspection_error = info
+            self.meta_error_title.setText(info.title)
+            self.meta_error_message.setText(f"{info.message} {info.hint}".strip())
+            self.meta_error_detail.setText(detail)
+            self.meta_error_detail.hide()
+            self.meta_details_button.setText("Technical details")
+            self.meta_details_button.setVisible(bool(detail))
+            self._set_meta_state("error")
+            self._render_catalog(FormatCatalog(), notify_fallback=False)
+            self._set_quality_error(info.title, f"{info.message} {info.hint}".strip())
             return
         url = self._valid_urls[0]
         self._inspection_url = url
+        self._last_inspection_error = None
+        self.meta_error_detail.hide()
+        self.meta_details_button.setText("Technical details")
         self._set_meta_state("busy")
         self._set_busy(True)
         self.inspect_button.setText("Inspecting…")
-        request_id = self._app.start_metadata_extraction(url)
+        self._render_catalog(FormatCatalog(), notify_fallback=False)
+        self._set_quality_loading(True)
+        request_id = self._app.start_metadata_extraction(url, force_refresh=force_refresh)
         if request_id is None:
             self._set_busy(False)
+            self._set_quality_loading(False)
+            info = ErrorInfo(
+                code="metadata_start_failed",
+                title="Could not inspect link",
+                message="yt-dlp could not be started.",
+                hint="Check the yt-dlp executable in Settings → Dependencies, then retry.",
+                retryable=True,
+                detail="Metadata inspection did not start.",
+            )
+            self._last_inspection_error = info
+            self._set_quality_error(info.title, f"{info.message} {info.hint}".strip())
+            self._set_meta_state("error")
+            self.meta_error_title.setText(info.title)
+            self.meta_error_message.setText(f"{info.message} {info.hint}".strip())
+            self.meta_error_detail.setText(info.detail)
+            self.meta_error_detail.hide()
+            self.meta_details_button.setVisible(True)
             return
         self._inspect_request_id = request_id
 
@@ -909,10 +1604,18 @@ class NewDownloadPage(QWidget):
             return
         self._inspect_request_id = None
         self._set_busy(False)
+        valid, _ = split_urls(self.url_edit.toPlainText())
+        current_url = valid[0] if len(valid) == 1 else ""
+        if not current_url or current_url != self._inspection_url:
+            # An outdated result must never overwrite a newer URL's state.
+            self._set_quality_loading(False)
+            return
         if not isinstance(metadata, MediaMetadata):
+            self._set_quality_loading(False)
             return
         self._metadata = metadata
         self._metadata_url = self._inspection_url
+        self._last_inspection_error = None
         self._populate_metadata(metadata)
         self._set_meta_state("content")
 
@@ -925,29 +1628,54 @@ class NewDownloadPage(QWidget):
         self._metadata_url = ""
         info = error if isinstance(error, ErrorInfo) else ErrorInfo(
             code="metadata_failed", title="Could not inspect link",
-            message=str(error), hint="Check the link and try again.", retryable=False, detail="",
+            message="Metadata could not be inspected for this link.",
+            hint="Check the link and try again.", retryable=False, detail="",
         )
+        self._last_inspection_error = info
         self.meta_error_title.setText(info.title)
         self.meta_error_message.setText(f"{info.message} {info.hint}".strip())
+        detail = info.detail.strip()
+        self.meta_error_detail.setText(detail)
+        self.meta_error_detail.hide()
+        self.meta_details_button.setText("Technical details")
+        self.meta_details_button.setVisible(bool(detail))
+        self._render_catalog(FormatCatalog(), notify_fallback=False)
+        self._set_quality_error(info.title, f"{info.message} {info.hint}".strip())
         self._set_meta_state("error")
+        self.action_status.setText(info.title)
 
     def _set_meta_state(self, state: str) -> None:
         self.meta_idle.setVisible(state == "idle")
         self.meta_busy.setVisible(state == "busy")
         self.meta_error.setVisible(state == "error")
         self.meta_content.setVisible(state == "content")
-        if state == "idle":
-            self.meta_error_title.setText("")
+        if state != "error":
+            self.meta_error_detail.hide()
+            self.meta_details_button.setText("Technical details")
 
     def _clear_metadata(self) -> None:
+        self._inspect_timer.stop()
         self._metadata = None
         self._metadata_url = ""
         self._inspection_url = ""
+        self._last_inspection_error = None
+        self._quality_fallback_message = ""
         self.meta_thumb.clear()
         self._set_meta_state("idle")
         self.meta_idle_text.setText(
             "Press “Inspect link” to fetch the title, available formats, and playlist entries with yt-dlp before downloading."
         )
+        self._render_catalog(FormatCatalog(), notify_fallback=False)
+        self._set_quality_loading(False)
+        self.quality_error_panel.hide()
+        self.quality_placeholder.setText(
+            "No media inspected yet. Enter a valid link — available qualities will load automatically."
+        )
+        self.quality_placeholder.show()
+        self.quality_source_label.setText(
+            "Paste a link to discover the resolutions and formats it actually offers."
+        )
+        self._update_quality_summary()
 
     def _clear_layout(self, layout) -> None:
         while layout.count():
@@ -961,7 +1689,7 @@ class NewDownloadPage(QWidget):
         self.meta_thumb.set_media(meta.thumbnail_url, "video")
         self._clear_layout(self.meta_badges)
         kind_badge = "audio" if self._is_audio_only_metadata(meta) else "video"
-        self.meta_badges.addWidget(Badge("Playlist" if meta.is_playlist else "Single media", "accent"))
+        self.meta_badges.addWidget(Badge("Playlist" if meta.is_playlist else kind_badge.title(), "accent"))
         self.meta_badges.addWidget(Badge(meta.platform_label, "purple" if not meta.is_playlist else "cyan"))
         if meta.live_status and meta.live_status not in {"not_live", "none", "was_live"}:
             self.meta_badges.addWidget(Badge(meta.live_status.replace("_", " ").title(), "warning"))
@@ -992,6 +1720,8 @@ class NewDownloadPage(QWidget):
             self.formats_table.insertRow(row)
             fps = f"{fmt.fps:g}" if fmt.fps else "—"
             details = fmt.format_note or fmt.note or fmt.protocol or ""
+            if fmt.bitrate:
+                details = f"{details} · {fmt.bitrate:.0f} kbps".strip(" ·")
             if fmt.dynamic_range and fmt.dynamic_range.lower() not in {"sdr", "none"}:
                 details = f"{details} · {fmt.dynamic_range}".strip(" ·")
             values = [
@@ -1046,6 +1776,7 @@ class NewDownloadPage(QWidget):
             self.details_grid.addWidget(value_label, row_index, 1)
         self.details_grid.setColumnStretch(1, 1)
         self.meta_description.setText(meta.description.strip() or "No description provided by the extractor.")
+        self._apply_discovered_formats(meta)
 
     @staticmethod
     def _is_audio_only_metadata(meta: MediaMetadata) -> bool:
@@ -1066,22 +1797,21 @@ class NewDownloadPage(QWidget):
         fmt = item.data(Qt.ItemDataRole.UserRole)
         if not isinstance(fmt, FormatInfo):
             return
-        selector = format_selector_for_format_id({
-            "format_id": fmt.format_id, "vcodec": fmt.vcodec, "acodec": fmt.acodec,
-        })
+        key = f"format:{fmt.format_id}"
+        if self._catalog.choice_for_key(key) is not None:
+            self._select_quality_key(key, user=True, update=False)
+            self._preset = "custom"
+            self._update_quality_summary()
+            self._schedule_preview()
+            self.action_status.setText(
+                f"Selected format {fmt.format_id} ({fmt.resolution_label}, {fmt.ext or 'auto'})."
+            )
+            return
+        selector = exact_format_selector(fmt, ffmpeg_available=self._app.ffmpeg.info.available)
         self.custom_selector.setText(selector)
-        self.preset_buttons["custom"].setChecked(True)
         self._preset = "custom"
-        self._apply_preset("custom")
-        self.custom_selector.setText(selector)
-        # Audio-only formats with an audio-only selection should also flip the
-        # audio-only switch so conversion options become available.
-        if not fmt.has_video and fmt.has_audio:
-            self.audio_only_check.blockSignals(True)
-            self.audio_only_check.setChecked(True)
-            self.audio_only_check.blockSignals(False)
-            self._apply_enabled_state()
-        self.action_status.setText(f"Using format {fmt.format_id} ({fmt.resolution_label}, {fmt.ext or 'auto'}) in the custom selector.")
+        self._on_quality_changed()
+        self.action_status.setText(f"Using format {fmt.format_id} ({fmt.resolution_label}, {fmt.ext or 'auto'}).")
 
     def _on_entry_selection_changed(self) -> None:
         has_selection = bool(self.entries_table.selectionModel() and self.entries_table.selectionModel().selectedRows())
@@ -1114,12 +1844,19 @@ class NewDownloadPage(QWidget):
 
     # --------------------------------------------------------------------- audio
     def _refresh_ffmpeg_state(self) -> None:
+        if self._metadata is not None and (
+            self._metadata.formats or self._metadata.is_playlist or self._metadata.entries
+        ):
+            self._apply_discovered_formats(self._metadata)
+        self._apply_enabled_state()
         self._update_audio_hint()
+        self._update_quality_summary()
         self._schedule_preview()
 
     def _on_theme_changed(self, _name: str) -> None:
         self._update_audio_hint()
         self._update_url_state()
+        self._update_quality_summary()
 
     def _update_audio_hint(self) -> None:
         fmt = str(self.audio_format.currentData() or "mp3")
@@ -1135,7 +1872,8 @@ class NewDownloadPage(QWidget):
         elif fmt == "best":
             text = "Audio is kept in its original format — no conversion is performed."
         else:
-            text = f"Audio will be converted to {fmt.upper()} with FFmpeg at quality {self.audio_quality.currentData()}."
+            quality = audio_quality_label(self.audio_quality.currentData() or "0")
+            text = f"Audio will be converted to {fmt.upper()} with FFmpeg at quality: {quality}."
             if fmt not in {"mp3", "m4a", "opus", "flac"} and self.embed_thumbnail_check.isChecked():
                 text += " Cover embedding may not be supported for this format."
         self.audio_hint.setText(text)
@@ -1143,33 +1881,107 @@ class NewDownloadPage(QWidget):
 
     def _on_audio_changed(self) -> None:
         self._update_audio_hint()
+        self._update_quality_summary()
         self._schedule_preview()
 
     # ------------------------------------------------------------------ collect
     def _current_selector(self) -> str:
-        video_codec = str(self.video_codec_combo.currentData() or "")
-        audio_codec = str(self.audio_codec_combo.currentData() or "")
-        if self._preset == "custom":
-            return FormatPreferences(mode="custom", custom_selector=self.custom_selector.text()).build_selector()
-        if self._preset == "best":
-            return FormatPreferences(mode="best", video_codec=video_codec, audio_codec=audio_codec).build_selector()
-        if self._preset in {"1080", "720"}:
+        ffmpeg = self._app.ffmpeg.info.available
+        custom = self.custom_selector.text().strip()
+        if custom:
+            return FormatPreferences(mode="custom", custom_selector=custom).build_selector(ffmpeg_available=ffmpeg)
+        video_codec = normalize_video_codec(self.video_codec_combo.currentData())
+        audio_codec = normalize_audio_codec(self.audio_codec_combo.currentData())
+        frame_rate = normalize_frame_rate(self.frame_rate_combo.currentData())
+        audio_quality = normalize_audio_quality(self.audio_quality.currentData())
+        choice = self._catalog.choice_for_key(self._quality_key)
+
+        if choice is not None:
+            if choice.category == "other":
+                return choice.selector
+            if choice.category == "audio" or self.audio_only_check.isChecked():
+                if audio_codec or audio_quality:
+                    return FormatPreferences(
+                        mode="audio_only",
+                        audio_codec=audio_codec,
+                        audio_quality=audio_quality,
+                    ).build_selector(ffmpeg_available=ffmpeg)
+                return "ba/b"
+            has_preferences = bool(video_codec or audio_codec or frame_rate or audio_quality)
+            if not has_preferences:
+                return choice.selector
+            if choice.category == "video" and choice.height:
+                return FormatPreferences(
+                    mode="resolution",
+                    resolution=choice.height,
+                    container=self.container_combo.currentData() or "",
+                    video_codec=video_codec,
+                    audio_codec=audio_codec,
+                    frame_rate=frame_rate,
+                    audio_quality=audio_quality,
+                ).build_selector(ffmpeg_available=ffmpeg)
             return FormatPreferences(
-                mode="resolution", resolution=1080 if self._preset == "1080" else 720,
-                video_codec=video_codec, audio_codec=audio_codec,
-            ).build_selector()
-        # audio
-        return "bestaudio/best"
+                mode="best",
+                container=self.container_combo.currentData() or "",
+                video_codec=video_codec,
+                audio_codec=audio_codec,
+                frame_rate=frame_rate,
+                audio_quality=audio_quality,
+            ).build_selector(ffmpeg_available=ffmpeg)
+
+        # No inspected formats loaded yet: still produce a safe selector.
+        if self.audio_only_check.isChecked():
+            if audio_codec or audio_quality:
+                return FormatPreferences(
+                    mode="audio_only",
+                    audio_codec=audio_codec,
+                    audio_quality=audio_quality,
+                ).build_selector(ffmpeg_available=ffmpeg)
+            return "ba/b"
+        if self._quality_key.startswith("height:"):
+            height = normalize_resolution(self._quality_key.split(":", 1)[1])
+            return FormatPreferences(
+                mode="resolution",
+                resolution=height,
+                video_codec=video_codec,
+                audio_codec=audio_codec,
+                frame_rate=frame_rate,
+                audio_quality=audio_quality,
+            ).build_selector(ffmpeg_available=ffmpeg)
+        if self._quality_key == "audio":
+            return "ba/b"
+        if video_codec or audio_codec or frame_rate or audio_quality:
+            return FormatPreferences(
+                mode="best",
+                video_codec=video_codec,
+                audio_codec=audio_codec,
+                frame_rate=frame_rate,
+                audio_quality=audio_quality,
+            ).build_selector(ffmpeg_available=ffmpeg)
+        return "bv*+ba/b" if ffmpeg else "b/bv*"
 
     def _collect_options(self) -> DownloadOptions:
         raw_tokens = tuple(parse_argument_string(self.extra_args.text())) if self.extra_args.text().strip() else ()
-        audio_only = self._preset == "audio"
+        audio_only = self.audio_only_check.isChecked() or self._quality_key == "audio"
+        choice = self._catalog.choice_for_key(self._quality_key)
+        resolution = choice.height if choice is not None and choice.category == "video" else None
+        if resolution is None and self._quality_key.startswith("height:"):
+            resolution = normalize_resolution(self._quality_key.split(":", 1)[1])
+        frame_rate = normalize_frame_rate(self.frame_rate_combo.currentData())
+        merge_override = str(self.merge_combo.currentData() or "")
+        container = str(self.container_combo.currentData() or "")
+        merge_container = ""
+        if not audio_only:
+            if self._app.ffmpeg.info.available:
+                merge_container = merge_override or container
+            elif merge_override:
+                merge_container = merge_override
         return DownloadOptions(
             output_dir=self.output_dir.text().strip(),
             output_template=self.output_template.text().strip(),
             format_selector=self._current_selector(),
             format_sort=self.format_sort.text().strip(),
-            merge_output_format=str(self.merge_combo.currentData() or "") if not audio_only else "",
+            merge_output_format=merge_container,
             audio_only=audio_only,
             audio_format=str(self.audio_format.currentData() or "mp3") if audio_only else "mp3",
             audio_quality=str(self.audio_quality.currentData() or "0"),
@@ -1201,6 +2013,10 @@ class NewDownloadPage(QWidget):
             ),
             extra_args=raw_tokens,
             raw_cli=self.raw_cli_check.isChecked(),
+            resolution=resolution,
+            frame_rate=frame_rate,
+            video_codec=normalize_video_codec(self.video_codec_combo.currentData()),
+            audio_codec=normalize_audio_codec(self.audio_codec_combo.currentData()),
         )
 
     # ------------------------------------------------------------------- preview
@@ -1217,7 +2033,7 @@ class NewDownloadPage(QWidget):
             self.preview_label.setText(self._preview_text)
             self.preview_note.setText("Fix the per-task arguments to see a valid command preview.")
             return
-        except Exception as exc:  # pragma: no cover - defensive
+        except (ValueError, RuntimeError, TypeError, OSError) as exc:  # pragma: no cover - defensive
             self._preview_text = f"Preview unavailable: {exc}"
             self.preview_label.setText(self._preview_text)
             return
@@ -1234,7 +2050,7 @@ class NewDownloadPage(QWidget):
             self._preview_text = f"Configuration problem: {exc.message}"
             self.preview_label.setText(self._preview_text)
             self.preview_note.setText("Fix the highlighted configuration in Advanced Options or Settings, then return here.")
-        except Exception as exc:  # pragma: no cover - defensive
+        except (ValueError, RuntimeError, TypeError, OSError) as exc:  # pragma: no cover - defensive
             self._preview_text = f"Preview unavailable: {exc}"
             self.preview_label.setText(self._preview_text)
 
@@ -1262,14 +2078,11 @@ class NewDownloadPage(QWidget):
                 return f"The installed FFmpeg build has no encoder for {fmt.upper()}. Choose another audio format or install a full FFmpeg build."
             if self.embed_thumbnail_check.isChecked() and not supports_embedded_thumbnail(fmt):
                 return f"Embedding cover art is not supported for {fmt.upper()} output. Choose MP3, M4A, Opus, or FLAC, or disable thumbnail embedding."
-        if self.embed_thumbnail_check.isChecked() or self.embed_metadata_check.isChecked() or self.embed_subs_check.isChecked():
-            if not self._app.ffmpeg.info.available and not options.raw_cli:
-                return "Thumbnail/metadata/subtitle embedding needs FFmpeg, which was not detected. Install FFmpeg or disable embedding."
-        if not self._app.ytdlp.info.available and not options.raw_cli:
-            # A task could still be queued while detection is running; only
-            # block once detection has completed and found nothing usable.
-            if not self._app.ytdlp.is_probing:
-                return "yt-dlp is not available. Configure its path in Settings → Dependencies before adding downloads."
+        embedding = any(box.isChecked() for box in (self.embed_thumbnail_check, self.embed_metadata_check, self.embed_subs_check))
+        if embedding and not self._app.ffmpeg.info.available and not options.raw_cli:
+            return "Embedding requires FFmpeg. Install it or disable embedding."
+        if not (self._app.ytdlp.info.available or options.raw_cli or self._app.ytdlp.is_probing):
+            return "Configure yt-dlp in Settings → Dependencies before adding downloads."
         for token in options.extra_args:
             if is_sensitive_argument_token(token):
                 return (
@@ -1310,7 +2123,7 @@ class NewDownloadPage(QWidget):
             self.action_status.setText(exc.message)
             self._app.events.notification.emit("warning", "Could not add download", exc.message)
             return
-        except Exception as exc:  # pragma: no cover - defensive
+        except (ValueError, RuntimeError, TypeError, OSError) as exc:  # pragma: no cover - defensive
             logger.exception("Unexpected error while adding downloads")
             self.action_status.setText("An unexpected error occurred while adding the download.")
             self._app.events.notification.emit("error", "Could not add download", str(exc))
@@ -1340,12 +2153,13 @@ class NewDownloadPage(QWidget):
         self.custom_selector.clear()
         self.format_sort.clear()
         self.merge_combo.setCurrentIndex(0)
-        self.video_codec_combo.setCurrentIndex(0)
-        self.audio_codec_combo.setCurrentIndex(0)
+        self._quality_user_selected = False
+        self._quality_fallback_message = ""
+        self._quality_key = "best"
+        self._load_quality_defaults()
         self.output_dir.clear()
         self.output_template.clear()
         self.audio_format.setCurrentIndex(max(0, self.audio_format.findData("mp3")))
-        self.audio_quality.setCurrentIndex(0)
         for check in (
             self.audio_only_check, self.embed_thumbnail_check, self.embed_metadata_check,
             self.write_thumbnail_check, self.write_description_check, self.write_info_json_check,
@@ -1364,7 +2178,9 @@ class NewDownloadPage(QWidget):
         self.playlist_match.clear()
         self.download_archive.clear()
         self.extra_args.clear()
-        self._apply_preset("best")
+        self._select_quality_key("best", user=False, update=False)
+        self._apply_enabled_state()
+        self._update_quality_summary()
         self.action_status.setText("Form reset.")
         self._update_preview()
 

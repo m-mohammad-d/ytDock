@@ -44,7 +44,7 @@ ICNS_TYPES: tuple[tuple[bytes, int], ...] = (
 def render_png(size: int) -> bytes:
     """Rasterise the SVG at ``size`` x ``size`` and return PNG bytes."""
 
-    from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QRectF
+    from PySide6.QtCore import QBuffer, QIODevice, QRectF
     from PySide6.QtGui import QImage, QPainter
     from PySide6.QtSvg import QSvgRenderer
 

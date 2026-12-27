@@ -1,0 +1,4 @@
+include LICENSE CHANGELOG.md
+recursive-include docs *.md *.png
+recursive-include scripts *.py *.iss *.sh
+recursive-include tests *.py

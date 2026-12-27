@@ -206,7 +206,7 @@ class OptionRow(QFrame):
             self._check.setChecked(bool(value))
         elif kind == "choice":
             index = self._combo.findData(str(value or ""))
-            self._combo.setCurrentIndex(index if index >= 0 else 0)
+            self._combo.setCurrentIndex(max(index, 0))
         elif kind == "multi":
             items = value if isinstance(value, (list, tuple)) else ([value] if value else [])
             self._text.setPlainText("\n".join(str(item) for item in items))
@@ -516,7 +516,7 @@ class AdvancedOptionsPage(QWidget):
     # ============================================================== category list
     def _category_counts(self) -> Counter[str]:
         counts: Counter[str] = Counter()
-        for key, value in clean_advanced_values(self._pending).items():
+        for key in clean_advanced_values(self._pending):
             spec = SPECS_BY_KEY.get(key)
             if spec is not None:
                 counts[spec.category] += 1
@@ -694,7 +694,7 @@ class AdvancedOptionsPage(QWidget):
         self.discard_button.setEnabled(dirty)
         warnings = [w for w in validate_advanced_values(self._pending) if w not in self._errors.values()]
         if self._errors:
-            warnings = [f"Fix the highlighted option value before saving." if not w.startswith("Option") else w for w in warnings]
+            warnings = ["Fix the highlighted option value before saving." if not w.startswith("Option") else w for w in warnings]
         messages: list[str] = []
         if self._global_error:
             messages.append(self._global_error)
@@ -822,7 +822,7 @@ class AdvancedOptionsPage(QWidget):
             for category in categories:
                 self.ref_category.addItem(category, category)
             index = self.ref_category.findData(current)
-            self.ref_category.setCurrentIndex(index if index >= 0 else 0)
+            self.ref_category.setCurrentIndex(max(index, 0))
             self.ref_category.blockSignals(False)
         if catalog.loaded:
             self.ref_note.setText(

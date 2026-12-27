@@ -12,6 +12,7 @@ from pathlib import Path
 from ytdl_studio.core.exceptions import ValidationError
 from ytdl_studio.downloads.models import DownloadTask
 from ytdl_studio.utils.formatting import to_storage_datetime
+from ytdl_studio.utils.redaction import redact_text
 
 EXPORT_FORMATS = ("json", "csv", "m3u")
 _MEDIA_EXTENSIONS = {
@@ -35,7 +36,7 @@ def _task_to_export_dict(task: DownloadTask) -> dict[str, object]:
 
     return {
         "id": task.id,
-        "url": task.url,
+        "url": redact_text(task.url),
         "title": task.title,
         "status": task.status.value,
         "extractor": task.extractor,
@@ -49,7 +50,7 @@ def _task_to_export_dict(task: DownloadTask) -> dict[str, object]:
         "started_at": _iso(task.started_at),
         "completed_at": _iso(task.completed_at),
         "output_paths": list(task.output_paths),
-        "error": task.error,
+        "error": redact_text(task.error) if task.error else None,
         "format_selector": task.options.format_selector,
         "audio_only": task.options.audio_only,
         "audio_format": task.options.audio_format,
@@ -112,6 +113,9 @@ def _write_csv(target: Path, tasks: list[DownloadTask]) -> None:
             for task in tasks:
                 row = _task_to_export_dict(task)
                 row["output_paths"] = os.pathsep.join(task.output_paths)
+                for key, value in row.items():
+                    if isinstance(value, str) and value.lstrip().startswith(("=", "+", "-", "@")):
+                        row[key] = "'" + value
                 writer.writerow(row)
         os.replace(temp_name, target)
     except Exception:
@@ -131,6 +135,9 @@ def _write_m3u(target: Path, tasks: list[DownloadTask]) -> None:
         extension = path_extension(output)
         if extension and extension not in _MEDIA_EXTENSIONS:
             continue
-        lines.append(f"#EXTINF:-1,{task.uploader + ' - ' if task.uploader else ''}{task.title}")
+        if "\n" in output or "\r" in output:
+            continue
+        description = " - ".join(filter(None, (task.uploader, task.title)))
+        lines.append("#EXTINF:-1," + " ".join(description.splitlines()))
         lines.append(output)
     _atomic_write_text(target, "\n".join(lines) + "\n")

@@ -16,35 +16,35 @@ from PySide6.QtGui import QColor, QFont, QFontDatabase, QGuiApplication, QPalett
 from PySide6.QtWidgets import QApplication, QWidget
 
 DARK: dict[str, str] = {
-    "window": "#0A0E18",
-    "window_alt": "#0D1322",
-    "sidebar": "#0C1120",
-    "topbar": "#0C1120",
-    "surface": "#111829",
-    "surface_alt": "#162036",
-    "surface_high": "#1B2740",
-    "card": "#111829",
-    "card_hover": "#162036",
+    "window": "#101114",
+    "window_alt": "#101114",
+    "sidebar": "#17191E",
+    "topbar": "#17191E",
+    "surface": "#17191E",
+    "surface_alt": "#1D2026",
+    "surface_high": "#252932",
+    "card": "#17191E",
+    "card_hover": "#1D2026",
     "card_active": "#1A2540",
-    "input_bg": "#0D1424",
-    "input_border": "#26334E",
+    "input_bg": "#1D2026",
+    "input_border": "#292D35",
     "input_border_hover": "#34456A",
-    "border": "#25314B",
-    "border_soft": "#1A2439",
-    "text": "#E9EEF9",
-    "text_muted": "#98A6C2",
-    "text_faint": "#687894",
-    "accent": "#6675FF",
+    "border": "#292D35",
+    "border_soft": "#292D35",
+    "text": "#F3F4F6",
+    "text_muted": "#9CA3AF",
+    "text_faint": "#9298A3",
+    "accent": "#7C8CFF",
     "accent_hover": "#7B89FF",
     "accent_pressed": "#5563EB",
     "accent_soft": "rgba(102, 117, 255, 0.16)",
     "accent_soft_hover": "rgba(102, 117, 255, 0.24)",
-    "on_accent": "#FFFFFF",
-    "success": "#3DDC97",
+    "on_accent": "#101114",
+    "success": "#36C98F",
     "success_soft": "rgba(61, 220, 151, 0.14)",
-    "warning": "#F7B955",
+    "warning": "#F2B84B",
     "warning_soft": "rgba(247, 185, 85, 0.14)",
-    "danger": "#FF7185",
+    "danger": "#F16C72",
     "danger_hover": "#FF8999",
     "danger_soft": "rgba(255, 113, 133, 0.14)",
     "info": "#5BB8FF",
@@ -243,8 +243,11 @@ QLabel[role="h1"] { font-size: 26px; font-weight: 800; color: $text; }
 QLabel[role="h2"] { font-size: 18px; font-weight: 700; color: $text; }
 QLabel[role="h3"] { font-size: 14px; font-weight: 700; color: $text; }
 QLabel[role="section"] {
-    font-size: 11px; font-weight: 700; color: $text_faint; letter-spacing: 1.1px;
+    font-size: 15px; font-weight: 600; color: $text;
 }
+QLabel[role="danger"] { color: $danger; }
+QLabel[role="success"] { color: $success; }
+QFrame#TaskPanel:focus { border-color: $accent; }
 QLabel[role="muted"] { color: $text_muted; font-size: 12px; }
 QLabel[role="faint"] { color: $text_faint; font-size: 12px; }
 QLabel[role="caption"] { color: $text_muted; font-size: 11px; font-weight: 600; }
@@ -401,6 +404,38 @@ QPushButton[variant="seg"] {
 }
 QPushButton[variant="seg"]:hover { color: $text; background: $surface_high; }
 QPushButton[variant="seg"]:checked { background: $accent; border-color: $accent; color: $on_accent; }
+
+QPushButton[variant="quality"] {
+    background: $surface_alt;
+    border: 1px solid $border;
+    border-radius: 10px;
+    padding: 8px 10px;
+    min-height: 24px;
+    font-size: 12px;
+    font-weight: 600;
+    color: $text_muted;
+}
+QPushButton[variant="quality"]:hover { background: $surface_high; color: $text; border-color: $input_border_hover; }
+QPushButton[variant="quality"]:checked {
+    background: $accent_soft;
+    border-color: $accent;
+    color: $accent;
+}
+QPushButton[variant="quality"]:disabled { color: $text_faint; background: $surface; border-color: $border_soft; }
+
+QPushButton[variant="collapse"] {
+    background: $surface_alt;
+    border: 1px solid $border_soft;
+    border-radius: 10px;
+    padding: 8px 12px;
+    text-align: left;
+    color: $text;
+    font-size: 12px;
+    font-weight: 600;
+}
+QPushButton[variant="collapse"]:hover { background: $surface_high; border-color: $border; }
+QPushButton[variant="collapse"]:checked { background: $accent_soft; border-color: $accent; color: $text; }
+QPushButton[variant="collapse"]:disabled { color: $text_faint; background: $surface; border-color: $border_soft; }
 
 QPushButton[variant="icon"] {
     background: transparent;
@@ -730,8 +765,8 @@ class ThemeManager(QObject):
             scheme_signal = getattr(hints, "colorSchemeChanged", None)
             if scheme_signal is not None:
                 scheme_signal.connect(lambda *_: self._on_system_scheme_changed())
-        except Exception:  # pragma: no cover - older Qt
-            pass
+        except (AttributeError, RuntimeError):
+            self._mode = "dark" if self._mode == "system" else self._mode
         self._active = self._resolve(self._mode)
         self._install()
 
@@ -768,7 +803,7 @@ class ThemeManager(QObject):
                     a = float(match.group(4)) if match.group(4) is not None else 1.0
                     if a <= 1.0:
                         a *= 255.0
-                    color = QColor(r, g, b, max(0, min(255, int(round(a)))))
+                    color = QColor(r, g, b, max(0, min(255, round(a))))
                 except (TypeError, ValueError):
                     color = QColor()
         if not color.isValid():
@@ -794,9 +829,8 @@ class ThemeManager(QObject):
     def set_mode(self, mode: str) -> None:
         if mode not in {"dark", "light", "system"}:
             mode = "dark"
-        if mode == self._mode:
-            if mode != "system":
-                return
+        if mode == self._mode and mode != "system":
+            return
         self._mode = mode
         resolved = self._resolve(mode)
         if resolved == self._active:
@@ -819,14 +853,14 @@ class ThemeManager(QObject):
                 return "light"
             if scheme == Qt.ColorScheme.Dark:
                 return "dark"
-        except Exception:
-            pass
+        except (AttributeError, RuntimeError):
+            return "dark"
         # System mode on platforms without a usable signal: follow the OS hint
         # available in Qt, defaulting to dark for this dark-first application.
         try:
             window = self._app.palette().color(QPalette.ColorRole.Window)
             return "light" if window.lightness() > 140 else "dark"
-        except Exception:
+        except RuntimeError:
             return "dark"
 
     def _on_system_scheme_changed(self, *_: object) -> None:
