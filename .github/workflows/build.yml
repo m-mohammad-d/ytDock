@@ -1,3 +1,4 @@
+
 name: Desktop packages
 
 on:
@@ -8,12 +9,6 @@ on:
         required: false
         default: latest
         type: string
-
-  pull_request:
-
-  push:
-    tags:
-      - "v*"
 
 permissions:
   contents: read
@@ -39,25 +34,13 @@ jobs:
         id: resolve
         shell: bash
         env:
-          INPUT_VERSION: ${{ inputs.version || 'latest' }}
-          REF_TYPE: ${{ github.ref_type }}
-          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
         run: |
           set -Eeuo pipefail
 
-          if [[ "$REF_TYPE" == "tag" ]]; then
-            requested="${REF_NAME#v}"
-          elif [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
-            requested="${INPUT_VERSION:-latest}"
-          else
-            requested="latest"
-          fi
-
+          requested="${INPUT_VERSION:-latest}"
           requested="${requested//[[:space:]]/}"
 
-          echo "Event: $GITHUB_EVENT_NAME"
-          echo "Ref type: $REF_TYPE"
-          echo "Ref name: $REF_NAME"
           echo "Requested version: $requested"
 
           if [[ "$requested" != "latest" ]]; then
@@ -273,8 +256,6 @@ jobs:
       - version
       - package
 
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-
     runs-on: ubuntu-24.04
 
     permissions:
@@ -329,10 +310,12 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.ref_name }}
-          name: YTDock ${{ github.ref_name }}
+          tag_name: v${{ needs.version.outputs.version }}
+          target_commitish: ${{ github.sha }}
+          name: YTDock v${{ needs.version.outputs.version }}
           generate_release_notes: true
-          prerelease: ${{ contains(github.ref_name, '-') }}
+          prerelease: false
+          overwrite_files: true
           fail_on_unmatched_files: true
           files: |
             release-assets/*.AppImage
