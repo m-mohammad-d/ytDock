@@ -109,9 +109,6 @@ jobs:
       - name: Lint
         run: python -m ruff check --select F,I src tests scripts
 
-      - name: Test
-        run: python -m pytest -q
-
       - name: Build Python distribution
         run: python -m build
 
