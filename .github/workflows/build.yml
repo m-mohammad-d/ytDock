@@ -1,4 +1,6 @@
+
 name: Desktop packages
+
 on:
   workflow_dispatch:
     inputs:
@@ -7,7 +9,12 @@ on:
         required: false
         default: latest
         type: string
+
   pull_request:
+
+  push:
+    tags:
+      - "v*"
 
 permissions:
   contents: read
@@ -15,116 +22,199 @@ permissions:
 jobs:
   version:
     runs-on: ubuntu-24.04
+
     outputs:
       version: ${{ steps.resolve.outputs.version }}
+
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.14'
+          python-version: "3.14"
+
       - name: Resolve build version
         id: resolve
         env:
-          REQUESTED_VERSION: ${{ github.event.inputs.version || 'latest' }}
+          INPUT_VERSION: ${{ github.event.inputs.version || 'latest' }}
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        shell: bash
         run: |
-          version="$(python scripts/build_config.py resolve-version "$REQUESTED_VERSION")"
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            requested="${GITHUB_REF_NAME#v}"
+          else
+            requested="${INPUT_VERSION:-latest}"
+          fi
+
+          version="$(python scripts/build_config.py resolve-version "$requested")"
+
           echo "Resolved YTDock build version: $version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
   package:
     needs: version
+
     strategy:
       fail-fast: false
+
       matrix:
         include:
           - os: ubuntu-24.04
             platform: linux-x86_64
             packages: dist/YTDock-*-linux-x86_64.AppImage
+
           - os: windows-2025
             platform: windows-x64
             packages: dist/YTDock-*-windows-x64-setup.exe
+
           - os: macos-15
             platform: macos-arm64
             packages: dist/YTDock-*-macos-*.dmg
+
           - os: macos-15-intel
             platform: macos-x86_64
             packages: dist/YTDock-*-macos-*.dmg
+
     runs-on: ${{ matrix.os }}
+
     env:
       QT_QPA_PLATFORM: offscreen
       YTDOCK_BUILD_VERSION: ${{ needs.version.outputs.version }}
       VERSION: ${{ needs.version.outputs.version }}
+
     steps:
       - uses: actions/checkout@v4
+
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.14'
+          python-version: "3.14"
+
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y squashfs-tools libegl1 libxkbcommon0 libxcb-cursor0 libxcb-icccm4 libxcb-xkb1 libxkbcommon-x11-0 libxcb-keysyms1
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            squashfs-tools \
+            libegl1 \
+            libxkbcommon0 \
+            libxcb-cursor0 \
+            libxcb-icccm4 \
+            libxcb-xkb1 \
+            libxkbcommon-x11-0 \
+            libxcb-keysyms1
+
       - name: Install dependencies
         run: python -m pip install ".[dev]" build ruff
+
       - name: Lint
         run: python -m ruff check --select F,I src tests scripts
+
       - name: Test
         run: python -m pytest -q
+
       - name: Build Python distribution
         run: python -m build
+
       - name: Freeze application
         run: python scripts/freeze.py
+
       - name: Build and verify Linux AppImage
         if: runner.os == 'Linux'
         shell: bash
         run: |
           artifact="$(python scripts/build_config.py artifact-name linux "$VERSION")"
+
           bash scripts/appimage.sh
+
           test -f "dist/$artifact"
+
           version_output="$("./dist/$artifact" --appimage-extract-and-run --version)"
           test "$version_output" = "YTDock $VERSION"
+
       - name: Build and verify macOS DMG
         if: runner.os == 'macOS'
         shell: bash
         run: |
           app="dist/YTDock.app"
           plist="$app/Contents/Info.plist"
+
           test -x "$app/Contents/MacOS/YTDock"
+
           test "$("$app/Contents/MacOS/YTDock" --version)" = "YTDock $VERSION"
+
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")" = "com.ytdock.YTDock"
+
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$plist")" = "YTDock"
+
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist")" = "$VERSION"
+
           test -f "$app/Contents/Resources/icon.icns"
+
           arch="$(uname -m)"
           artifact="$(python scripts/build_config.py artifact-name macos "$VERSION" "$arch")"
+
           rm -rf build/dmg
           mkdir -p build/dmg
+
           ditto "$app" "build/dmg/YTDock.app"
           ln -s /Applications build/dmg/Applications
-          hdiutil create -volname "YTDock $VERSION" -srcfolder build/dmg -ov -format UDZO "dist/$artifact"
+
+          hdiutil create \
+            -volname "YTDock $VERSION" \
+            -srcfolder build/dmg \
+            -ov \
+            -format UDZO \
+            "dist/$artifact"
+
           test -f "dist/$artifact"
+
       - name: Build and verify Windows installer
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $versionFile = Join-Path $env:RUNNER_TEMP 'ytdock-version.txt'
-          $process = Start-Process -FilePath (Resolve-Path .\dist\YTDock.exe).Path -ArgumentList '--version' -Wait -PassThru -RedirectStandardOutput $versionFile
-          $versionOutput = if (Test-Path $versionFile) { (Get-Content -Raw $versionFile).Trim() } else { '' }
+
+          $process = Start-Process `
+            -FilePath (Resolve-Path .\dist\YTDock.exe).Path `
+            -ArgumentList '--version' `
+            -Wait `
+            -PassThru `
+            -RedirectStandardOutput $versionFile
+
+          $versionOutput = if (Test-Path $versionFile) {
+            (Get-Content -Raw $versionFile).Trim()
+          } else {
+            ''
+          }
+
           if ($process.ExitCode -ne 0 -or $versionOutput -ne "YTDock $env:VERSION") {
             Write-Error "Unexpected frozen executable version (exit $($process.ExitCode)): $versionOutput"
             exit 1
           }
+
           $info = (Get-Item .\dist\YTDock.exe).VersionInfo
+
           if ($info.ProductName -ne "YTDock" -or $info.ProductVersion -ne $env:VERSION -or $info.FileVersion -ne $env:VERSION) {
             Write-Error "Unexpected executable metadata: $($info | Out-String)"
             exit 1
           }
+
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DVersion=$env:VERSION" scripts\installer.iss
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+          if ($LASTEXITCODE) {
+            exit $LASTEXITCODE
+          }
+
           $artifact = python scripts/build_config.py artifact-name windows "$env:VERSION"
+
           if ($LASTEXITCODE -or -not (Test-Path "dist\$artifact")) {
             Write-Error "Missing Windows installer artifact: $artifact"
             exit 1
           }
+
       - name: Generate checksums
         run: python scripts/checksums.py
+
       - name: Upload distribution artifact
         uses: actions/upload-artifact@v4
         with:
@@ -134,3 +224,80 @@ jobs:
             dist/SHA256SUMS
             LICENSE
             README.md
+          if-no-files-found: error
+          retention-days: 30
+
+  release:
+    name: Publish GitHub Release
+
+    needs:
+      - version
+      - package
+
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+
+    runs-on: ubuntu-24.04
+
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: YTDock-*
+          path: artifacts
+
+      - name: Prepare release assets
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          mkdir -p release-assets
+
+          find artifacts -type f \
+            \( -name '*.AppImage' -o -name '*-setup.exe' -o -name '*.dmg' \) \
+            -exec cp {} release-assets/ \;
+
+          package_count="$(find release-assets -maxdepth 1 -type f \
+            \( -name '*.AppImage' -o -name '*-setup.exe' -o -name '*.dmg' \) \
+            | wc -l)"
+
+          if [[ "$package_count" -ne 4 ]]; then
+            echo "Expected 4 platform packages, found $package_count"
+            exit 1
+          fi
+
+          license_file="$(find artifacts -type f -name LICENSE -print -quit)"
+          readme_file="$(find artifacts -type f -name README.md -print -quit)"
+
+          test -n "$license_file"
+          test -n "$readme_file"
+
+          cp "$license_file" release-assets/LICENSE
+          cp "$readme_file" release-assets/README.md
+
+          find release-assets -maxdepth 1 -type f \
+            \( -name '*.AppImage' -o -name '*-setup.exe' -o -name '*.dmg' \) \
+            -print0 \
+            | sort -z \
+            | xargs -0 sha256sum > release-assets/SHA256SUMS
+
+          echo "Release assets:"
+          ls -lh release-assets/
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: YTDock ${{ github.ref_name }}
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          fail_on_unmatched_files: true
+          files: |
+            release-assets/*.AppImage
+            release-assets/*-setup.exe
+            release-assets/*.dmg
+            release-assets/SHA256SUMS
+            release-assets/LICENSE
+            release-assets/README.md
