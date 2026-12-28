@@ -48,6 +48,7 @@ class DownloadRecord(Base):
     retry_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     options_json: Mapped[str] = mapped_column(Text, nullable=False, default="{}")
     output_paths_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
+    items_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     duration: Mapped[float | None] = mapped_column(Float, nullable=True)
     file_type: Mapped[str] = mapped_column(String(32), nullable=False, default="")
     media_kind: Mapped[str] = mapped_column(String(16), nullable=False, default="video")

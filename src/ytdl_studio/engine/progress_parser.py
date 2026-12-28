@@ -9,6 +9,7 @@ stages, warnings, and errors.
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from dataclasses import dataclass
@@ -18,6 +19,7 @@ from ytdl_studio.downloads.models import DownloadProgress
 PROGRESS_PREFIX = "__YTDL_PROGRESS__"
 ITEM_PREFIX = "__YTDL_ITEM__"
 FILE_PREFIX = "__YTDL_FILE__"
+SUBS_PREFIX = "__YTDL_SUBS__"
 
 # Fields are tab-separated; download progress output is intentionally free of
 # user-controlled text so a title containing tabs/newlines cannot corrupt it.
@@ -34,6 +36,10 @@ PROGRESS_TEMPLATE = (
 )
 ITEM_TEMPLATE = "before_dl:" + ITEM_PREFIX + "\t%(playlist_index)s\t%(playlist_count)s\t%(title)s"
 FILE_TEMPLATE = "after_move:" + FILE_PREFIX + "\t%(filepath)s"
+# Subtitle-only downloads do not emit after_move for subtitle files. This
+# template reports the requested subtitle descriptors (including filepath)
+# after conversion; the download manager keeps only the file paths.
+SUBTITLE_FILE_TEMPLATE = "after_video:" + SUBS_PREFIX + "\t%(requested_subtitles)j"
 
 _ANSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 _POSTPROCESSOR_RE = re.compile(r"^\[([A-Za-z0-9_]+)\]\s*(.*)$")
@@ -59,6 +65,7 @@ class ProgressUpdate:
     item_count: int | None = None
     title: str | None = None
     filepath: str | None = None
+    filepaths: tuple[str, ...] = ()
     postprocessor: str | None = None
     message: str | None = None
     status: str | None = None  # raw yt-dlp progress status
@@ -154,6 +161,8 @@ class ProgressParser:
             return self._parse_item(cleaned)
         if cleaned.startswith(FILE_PREFIX):
             return self._parse_file(cleaned)
+        if cleaned.startswith(SUBS_PREFIX):
+            return self._parse_subtitle_files(cleaned)
         if cleaned.startswith(_ERROR_HINTS):
             return ProgressUpdate(kind="error", message=cleaned, raw=cleaned)
         if cleaned.startswith("WARNING:"):
@@ -202,6 +211,30 @@ class ProgressParser:
         if not filepath:
             return ProgressUpdate(kind="info", raw=line, message=line)
         return ProgressUpdate(kind="file", raw=line, filepath=filepath)
+
+    def _parse_subtitle_files(self, line: str) -> ProgressUpdate:
+        body = line[len(SUBS_PREFIX):].removeprefix("\t").strip()
+        if not body:
+            return ProgressUpdate(kind="info", raw=line, message=line)
+        paths: list[str] = []
+        try:
+            data = json.loads(body)
+        except (ValueError, TypeError):
+            data = None
+        if isinstance(data, dict):
+            for entry in data.values():
+                if isinstance(entry, dict):
+                    path = str(entry.get("filepath") or "").strip()
+                    if path and path not in paths:
+                        paths.append(path)
+                elif isinstance(entry, str) and entry.strip():
+                    paths.append(entry.strip())
+        if not paths:
+            matches = re.findall(r"['\"]filepath['\"]\s*:\s*['\"]([^'\"]+)['\"]", body)
+            paths = list(dict.fromkeys(matches))
+        if not paths:
+            return ProgressUpdate(kind="info", raw=line, message=line)
+        return ProgressUpdate(kind="subfile", raw=line, filepaths=tuple(paths))
 
 
 def overall_progress(

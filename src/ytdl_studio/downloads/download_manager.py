@@ -28,11 +28,21 @@ from ytdl_studio.core.exceptions import (
 )
 from ytdl_studio.database.repositories.downloads import DownloadRepository
 from ytdl_studio.downloads.models import (
+    DownloadItem,
     DownloadOptions,
     DownloadStatus,
     DownloadTask,
     HistoryFilter,
+    PlaylistOptions,
     QueueSummary,
+    SubtitleOptions,
+)
+from ytdl_studio.downloads.playlist_selection import validate_playlist_options
+from ytdl_studio.downloads.subtitles import (
+    resolve_tracks_for_options,
+    subtitle_request_active,
+    validate_subtitle_options,
+    validate_subtitle_selection_against_tracks,
 )
 from ytdl_studio.downloads.queue_manager import QueueManager
 from ytdl_studio.downloads.scheduler import RetryPolicy
@@ -94,6 +104,31 @@ class _Runtime:
     completed_item_bytes: int = 0
     current_item_downloaded: int = 0
     output_paths: list[str] = field(default_factory=list)
+    # Per-item playlist orchestration state.
+    item_states: list[DownloadItem] = field(default_factory=list)
+    item_position: int = 0
+    item_output_start: int = 0
+    current_item_paths: list[str] = field(default_factory=list)
+    item_fallback_used: bool = False
+    context: BuildContext | None = None
+
+
+def _reset_download_items(
+    items: Sequence[DownloadItem],
+    status: DownloadStatus = DownloadStatus.PENDING,
+) -> tuple[DownloadItem, ...]:
+    return tuple(
+        item.with_changes(
+            status=status,
+            progress=0.0,
+            downloaded_bytes=0,
+            total_bytes=None,
+            error=None,
+            error_code=None,
+            output_paths=(),
+        )
+        for item in items
+    )
 
 
 class DownloadManager(QObject):
@@ -155,6 +190,7 @@ class DownloadManager(QObject):
                     started_at=None,
                     completed_at=None,
                     output_paths=(),
+                    items=_reset_download_items(task.items),
                 )
                 self._tasks[task.id] = reset
                 recovered.append(reset)
@@ -328,6 +364,21 @@ class DownloadManager(QObject):
             output_dir=str(resolved_dir),
             extra_args=tuple(str(token) for token in options.extra_args),
         )
+        validate_subtitle_options(normalized_options.subtitles)
+        validate_playlist_options(normalized_options.playlist)
+        planned_items: dict[str, tuple[DownloadItem, ...]] = {}
+        resolved_options: dict[str, DownloadOptions] = {}
+        for url in raw_urls:
+            meta = metadata.get(url)
+            options_for_url = (
+                self._options_for_metadata(meta, normalized_options)
+                if meta is not None else normalized_options
+            )
+            resolved_options[url] = options_for_url
+            if meta is not None:
+                planned_items[url] = self._plan_items_for_metadata(
+                    meta, options_for_url
+                )
         created: list[DownloadTask] = []
         skipped_duplicates: list[str] = []
         invalid: list[str] = []
@@ -346,7 +397,11 @@ class DownloadManager(QObject):
             if duplicate is not None:
                 skipped_duplicates.append(url)
                 continue
-            task = self._new_task(url, normalized_options, now, metadata.get(url), seeds.get(url))
+            task = self._new_task(
+                url, resolved_options.get(url, normalized_options), now,
+                metadata.get(url), seeds.get(url),
+                items=planned_items.get(url, ()),
+            )
             self._repo.add(task)
             self._tasks[task.id] = task
             created.append(task)
@@ -387,6 +442,123 @@ class DownloadManager(QObject):
             raise ValidationError(f"The output directory is not writable: {resolved}")
         return resolved
 
+    def _options_for_metadata(
+        self,
+        meta: MediaMetadata,
+        options: DownloadOptions,
+    ) -> DownloadOptions:
+        """Resolve manual-subtitle fallback to automatic captions when possible."""
+
+        subs = options.subtitles
+        if meta.is_playlist or meta.entries or not subtitle_request_active(subs):
+            return options
+        if not meta.subtitle_tracks:
+            return options
+        try:
+            matched, unmatched, manual, auto = resolve_tracks_for_options(
+                subs, meta.subtitle_tracks
+            )
+        except Exception:
+            return options
+        if not matched or unmatched:
+            return options
+        if (manual, auto) == (subs.write_subs, subs.write_auto_subs):
+            return options
+        mode = "both" if manual and auto else ("auto" if auto else "manual")
+        resolved = replace(
+            subs,
+            write_subs=manual,
+            write_auto_subs=auto,
+            mode=mode,
+        )
+        return replace(options, subtitles=resolved)
+
+    def _plan_items_for_metadata(
+        self,
+        meta: MediaMetadata,
+        options: DownloadOptions,
+    ) -> tuple[DownloadItem, ...]:
+        """Validate metadata/options and expand selected playlist entries."""
+
+        if meta.metadata_issues or meta.playlist_mismatch:
+            detail = " ".join(meta.metadata_issues) or (
+                "yt-dlp reported a different number of playlist items than it returned."
+            )
+            raise ValidationError(
+                f"Playlist metadata is incomplete or inconsistent: {detail} "
+                "Refresh the link and try again."
+            )
+        if meta.is_playlist or meta.entries:
+            if not meta.entries:
+                return ()
+            entries = list(meta.entries)
+            total = meta.playlist_count_reported or len(entries)
+            indices = [entry.index for entry in entries]
+            if len(set(indices)) != len(indices):
+                raise ValidationError(
+                    "Playlist metadata contains duplicate item indices. Refresh the link and try again."
+                )
+            explicit = bool(
+                options.playlist.items.strip() or options.playlist.selected_items
+            )
+            unavailable = {
+                entry.index: entry.unavailable_reason or entry.availability_label
+                for entry in entries
+                if entry.is_unavailable
+            }
+            selected = validate_playlist_options(
+                options.playlist,
+                total_items=total,
+                unavailable=unavailable if explicit else None,
+            )
+            if not selected:
+                selected = tuple(range(1, total + 1))
+            by_index = {entry.index: entry for entry in entries}
+            items: list[DownloadItem] = []
+            for index in selected:
+                entry = by_index.get(index)
+                if entry is None:
+                    raise ValidationError(
+                        f"Playlist metadata is incomplete: item {index} has no entry data. "
+                        "Refresh the link and try again."
+                    )
+                unavailable_reason = (
+                    entry.unavailable_reason or entry.availability_label
+                    if entry.is_unavailable
+                    else ""
+                )
+                items.append(
+                    DownloadItem(
+                        index=entry.index,
+                        title=entry.title,
+                        url=entry.url,
+                        video_id=entry.media_id,
+                        thumbnail_url=entry.thumbnail_url,
+                        uploader=entry.uploader or entry.channel,
+                        duration=entry.duration,
+                        availability=entry.availability_label,
+                        estimated_size=entry.estimated_size,
+                        unavailable_reason=unavailable_reason,
+                    )
+                )
+            return tuple(items)
+        if subtitle_request_active(options.subtitles):
+            validate_subtitle_selection_against_tracks(
+                options.subtitles,
+                meta.subtitle_tracks,
+                meta.subtitle_formats,
+            )
+        return ()
+
+    def _options_for_playlist_item(self, options: DownloadOptions) -> DownloadOptions:
+        playlist = options.playlist
+        item_playlist = PlaylistOptions(
+            reverse=playlist.reverse,
+            random=playlist.random,
+            download_archive=playlist.download_archive,
+        )
+        return replace(options, playlist=item_playlist)
+
     def _new_task(
         self,
         url: str,
@@ -394,6 +566,8 @@ class DownloadManager(QObject):
         now: datetime,
         metadata: MediaMetadata | None,
         seed: DownloadTask | None,
+        *,
+        items: tuple[DownloadItem, ...] = (),
     ) -> DownloadTask:
         title = url
         extractor = ""
@@ -410,13 +584,18 @@ class DownloadManager(QObject):
             duration = seed.duration
             total_items = seed.total_items or 1
             file_type = seed.file_type
+            if items or seed.items:
+                items = items or _reset_download_items(seed.items)
         if metadata is not None:
             title = metadata.title or url
             extractor = metadata.extractor_key or metadata.extractor
             uploader = metadata.uploader or metadata.channel
             thumbnail = metadata.thumbnail_url
             duration = metadata.duration
-            total_items = (metadata.playlist_count or len(metadata.entries) or None) if metadata.is_playlist else 1
+            if items:
+                total_items = len(items)
+            else:
+                total_items = (metadata.playlist_count or len(metadata.entries) or None) if metadata.is_playlist else 1
             file_type = ""
         if options.audio_only:
             file_type = options.audio_format if options.audio_format not in ("", "best") else "audio"
@@ -442,6 +621,7 @@ class DownloadManager(QObject):
             duration=duration,
             file_type=file_type,
             media_kind="audio" if options.audio_only else "video",
+            items=tuple(items),
         )
 
     # ------------------------------------------------------------------ dispatch
@@ -472,7 +652,8 @@ class DownloadManager(QObject):
         return sum(
             1
             for runtime in self._runtimes.values()
-            if runtime.process is not None and not runtime.cancel_requested
+            if not runtime.cancel_requested
+            and (runtime.process is not None or bool(runtime.item_states))
         )
 
     def _start_task(self, task_id: str) -> None:
@@ -489,8 +670,13 @@ class DownloadManager(QObject):
             output_dir.mkdir(parents=True, exist_ok=True)
             if not os.access(output_dir, os.W_OK | os.X_OK):
                 raise ValidationError(f"The output directory is not writable: {output_dir}")
-            command = build_command(task.url, task.options, context, program=program)
-            argv = command.args
+            playlist_mode = bool(task.items)
+            if playlist_mode:
+                command = None
+                argv: list[str] = []
+            else:
+                command = build_command(task.url, task.options, context, program=program)
+                argv = command.args
         except YtdlStudioError as exc:
             info = ErrorInfo(
                 code=getattr(exc, "code", "validation_error"),
@@ -519,7 +705,23 @@ class DownloadManager(QObject):
             self._finalize_failure(task, info)
             return
 
-        runtime = _Runtime(task_id=task_id, program=program, args=argv, preview=command.display())
+        playlist_mode = bool(task.items)
+        if playlist_mode:
+            runtime = _Runtime(
+                task_id=task_id,
+                program=program,
+                args=argv,
+                preview="",
+                context=context,
+                item_states=list(task.items),
+                item_count=len(task.items),
+            )
+        else:
+            runtime = _Runtime(
+                task_id=task_id, program=program, args=argv,
+                preview=command.display() if command is not None else "",
+                context=context,
+            )
         started = task.with_changes(
             status=DownloadStatus.EXTRACTING,
             started_at=utcnow(),
@@ -531,13 +733,25 @@ class DownloadManager(QObject):
             total_bytes=None,
             speed=None,
             eta=None,
-            current_item=None,
+            current_item=1 if playlist_mode else None,
+            total_items=len(task.items) if playlist_mode else task.total_items,
             queue_position=0,
             output_paths=(),
+            items=_reset_download_items(task.items) if playlist_mode else task.items,
         )
         self._tasks[task_id] = started
         self._persist(started)
         self._bus.download_updated.emit(started)
+        if playlist_mode:
+            runtime.item_states = list(started.items)
+            self._runtimes[task_id] = runtime
+            logger.info(
+                "Starting playlist download",
+                extra={"event": "download.start", "task_id": task_id, "url": task.url},
+            )
+            self._launch_next_item(task_id, runtime)
+            self._emit_stats_now()
+            return
         process_key = f"download:{task_id}"
         logger.info(
             "Starting download",
@@ -562,34 +776,547 @@ class DownloadManager(QObject):
         proc.failed.connect(lambda message, tid=task_id: self._on_process_error(tid, message))
         self._emit_stats_now()
 
+    # ------------------------------------------------------ playlist items
+    def _handle_playlist_progress(
+        self,
+        task_id: str,
+        runtime: _Runtime,
+        update: ProgressUpdate,
+        status_text: str,
+    ) -> None:
+        task = self._tasks.get(task_id)
+        progress = update.progress
+        if task is None or progress is None or task.status == DownloadStatus.PAUSED:
+            return
+        position = runtime.item_position
+        count = len(runtime.item_states)
+        if not (0 <= position < count):
+            return
+        item = runtime.item_states[position]
+        item_status = DownloadStatus.DOWNLOADING
+        task_status = DownloadStatus.DOWNLOADING
+        if status_text == "finished" or progress.percent >= 100.0:
+            item_status = DownloadStatus.PROCESSING
+            task_status = DownloadStatus.PROCESSING
+        downloaded_bytes = int(progress.downloaded_bytes or 0)
+        total_bytes = progress.total_bytes
+        updated_item = item.with_changes(
+            status=item_status,
+            progress=max(0.0, min(100.0, float(progress.percent or 0.0))),
+            downloaded_bytes=max(0, downloaded_bytes),
+            total_bytes=int(total_bytes) if total_bytes is not None else item.total_bytes,
+        )
+        runtime.item_states[position] = updated_item
+        runtime.current_item_downloaded = max(runtime.current_item_downloaded, downloaded_bytes)
+        overall = ((position + (float(progress.percent or 0.0) / 100.0)) / count) * 100.0 if count else 0.0
+        done_bytes = sum(
+            int(state.total_bytes or state.downloaded_bytes or 0)
+            for state in runtime.item_states[:position]
+        ) + downloaded_bytes
+        updated = task.with_changes(
+            status=task_status,
+            progress=max(0.0, min(100.0, overall)),
+            downloaded_bytes=max(0, done_bytes),
+            total_bytes=int(total_bytes) if total_bytes is not None else task.total_bytes,
+            speed=progress.speed if status_text == "downloading" else None,
+            eta=progress.eta if status_text == "downloading" else None,
+            current_item=position + 1,
+            total_items=count,
+            items=tuple(runtime.item_states),
+        )
+        self._tasks[task_id] = updated
+        self._bus.download_updated.emit(updated)
+        now = time.monotonic()
+        if now - runtime.last_persist >= _PROGRESS_PERSIST_INTERVAL:
+            self._persist(updated)
+            runtime.last_persist = now
+        self._schedule_stats()
+
+    def _mark_item_failed(self, item: DownloadItem, message: str, code: str) -> DownloadItem:
+        return item.with_changes(
+            status=DownloadStatus.FAILED,
+            error=message,
+            error_code=code,
+            progress=item.progress if item.progress > 0 else 0.0,
+        )
+
+    def _launch_next_item(
+        self,
+        task_id: str,
+        runtime: _Runtime,
+        *,
+        subtitle_override: str | None = None,
+    ) -> None:
+        if self._shutting_down or self._runtimes.get(task_id) is not runtime:
+            return
+        if runtime.cancel_requested:
+            return
+        task = self._tasks.get(task_id)
+        if task is None:
+            self._runtimes.pop(task_id, None)
+            self._dispatch()
+            return
+        position = runtime.item_position
+        count = len(runtime.item_states)
+        if position >= count:
+            self._finish_playlist_task(task_id, runtime)
+            return
+        item = runtime.item_states[position]
+        runtime.current_item_paths = []
+        runtime.current_item_downloaded = 0
+        runtime.error_lines = []
+        runtime.stdout_tail.clear()
+        runtime.stderr_tail.clear()
+        runtime.parser = ProgressParser()
+        runtime.item_index = position + 1
+        runtime.item_count = count
+        runtime.process = None
+        runtime.previous_status = None
+        if subtitle_override is None:
+            runtime.item_fallback_used = False
+        pending_override = subtitle_override
+
+        def fail_current(message: str, code: str, *, detail: str = "") -> None:
+            if detail:
+                runtime.error_lines.append(detail)
+                self._remember_log(task_id, f"[Item {item.index}] {detail}")
+            failed_item = self._mark_item_failed(item, message, code)
+            runtime.item_states[position] = failed_item
+            self._remember_log(
+                task_id,
+                f"[Item {item.index}] Failed: {message}",
+            )
+            # Advance and schedule asynchronously so large playlists never
+            # recurse deeply.
+            runtime.item_position = position + 1
+            self._emit_playlist_item_update(task_id, runtime, persist=True)
+            QTimer.singleShot(0, lambda: self._launch_next_item(task_id, runtime))
+
+        if item.unavailable_reason:
+            fail_current(
+                f"Playlist item {item.index} is unavailable: {item.unavailable_reason}.",
+                "video_unavailable",
+            )
+            return
+        item_url = (item.url or "").strip()
+        if not item_url and item.video_id:
+            # Flat playlist entries usually carry a watch URL. If only the ID
+            # is present, construct the canonical watch URL.
+            item_url = f"https://www.youtube.com/watch?v={item.video_id}"
+        if not item_url or not is_valid_url(item_url):
+            fail_current(
+                "This playlist item has no valid downloadable link. Refresh the playlist or skip the item.",
+                "item_extraction_failed",
+            )
+            return
+
+        updated_item = item.with_changes(
+            status=DownloadStatus.EXTRACTING,
+            error=None,
+            error_code=None,
+        )
+        runtime.item_states[position] = updated_item
+        task = task.with_changes(
+            status=DownloadStatus.EXTRACTING,
+            current_item=position + 1,
+            total_items=count,
+            items=tuple(runtime.item_states),
+            error=None,
+            error_code=None,
+            speed=None,
+            eta=None,
+        )
+        self._tasks[task_id] = task
+        self._bus.download_updated.emit(task)
+        self._remember_log(task_id, f"[Item {item.index}] Starting: {item.display_title}")
+
+        item_options = self._options_for_playlist_item(task.options)
+        if pending_override == "auto":
+            base_subs = item_options.subtitles
+            item_options = replace(
+                item_options,
+                subtitles=replace(
+                    base_subs,
+                    write_subs=False,
+                    write_auto_subs=True,
+                    mode="auto",
+                ),
+            )
+        context = runtime.context or self._build_context()
+        program = runtime.program
+        try:
+            command = build_command(item_url, item_options, context, program=program)
+            argv = list(command.args)
+            if "--no-playlist" not in argv and not item_options.raw_cli:
+                argv.append("--no-playlist")
+        except (YtdlStudioError, OSError, RuntimeError, ValueError, TypeError) as exc:
+            fail_current(
+                f"Could not prepare this playlist item: {exc}",
+                "item_extraction_failed",
+                detail=str(exc),
+            )
+            return
+        runtime.args = argv
+        runtime.preview = command.display()
+        process: ManagedProcess | None = None
+        try:
+            process = self._pm.start(f"download:{task_id}", program, argv)
+        except (YtdlStudioError, OSError, RuntimeError, ValueError, TypeError) as exc:
+            fail_current(
+                "The yt-dlp process for this item could not be started.",
+                "process_start_failed",
+                detail=str(exc),
+            )
+            return
+        runtime.process = process
+        self._runtimes[task_id] = runtime
+        process.line.connect(
+            lambda stream, text, tid=task_id, rt=runtime: self._on_line(tid, rt, stream, text)
+        )
+        process.finished.connect(
+            lambda code, status, tid=task_id, rt=runtime, pos=position, proc=process:
+                self._on_playlist_item_finished(tid, rt, pos, proc, code, status)
+        )
+        process.failed.connect(
+            lambda message, tid=task_id, rt=runtime, pos=position:
+                self._on_playlist_item_process_error(tid, rt, pos, message)
+        )
+
+    def _on_playlist_item_process_error(
+        self, task_id: str, runtime: _Runtime, position: int, message: str
+    ) -> None:
+        if self._runtimes.get(task_id) is not runtime:
+            return
+        runtime.error_lines.append(f"ERROR: {message}")
+        self._remember_log(task_id, f"[Item {position + 1}] ERROR: {message}")
+
+    def _emit_playlist_item_update(
+        self, task_id: str, runtime: _Runtime, *, persist: bool = False
+    ) -> None:
+        task = self._tasks.get(task_id)
+        if task is None:
+            return
+        count = len(runtime.item_states) or 1
+        finished = sum(
+            1 for item in runtime.item_states
+            if item.status in {DownloadStatus.COMPLETED, DownloadStatus.FAILED}
+        )
+        progress = (finished / count) * 100.0 if count else 0.0
+        updated = task.with_changes(
+            items=tuple(runtime.item_states),
+            output_paths=tuple(dict.fromkeys(runtime.output_paths)),
+            progress=max(0.0, min(100.0, progress)),
+            current_item=min(runtime.item_position + 1, count),
+            total_items=len(runtime.item_states),
+        )
+        self._tasks[task_id] = updated
+        if persist:
+            self._persist(updated)
+        self._bus.download_updated.emit(updated)
+
+    def _on_playlist_item_finished(
+        self,
+        task_id: str,
+        runtime: _Runtime,
+        position: int,
+        process: ManagedProcess,
+        exit_code: int,
+        exit_status: str,
+    ) -> None:
+        if self._runtimes.get(task_id) is not runtime:
+            return
+        if runtime.process is not process:
+            return
+        if self._shutting_down:
+            return
+        task = self._tasks.get(task_id)
+        if task is None:
+            self._runtimes.pop(task_id, None)
+            self._dispatch()
+            return
+        if runtime.cancel_requested or task.status == DownloadStatus.CANCELLED:
+            runtime.process = None
+            self._runtimes.pop(task_id, None)
+            self._dispatch()
+            return
+        if not (0 <= position < len(runtime.item_states)):
+            self._finish_playlist_task(task_id, runtime)
+            return
+        item = runtime.item_states[position]
+        item_paths = tuple(dict.fromkeys(runtime.current_item_paths))
+        success = exit_code == 0 and exit_status == "normal"
+        raw = self._collect_error_text(runtime, exit_code) if not success else ""
+        subtitle_warning_lines = [
+            line for line in [*runtime.stderr_tail, *runtime.stdout_tail, *runtime.error_lines]
+            if any(
+                phrase in line.lower()
+                for phrase in (
+                    "no subtitle format found matching",
+                    "no subtitle formats available",
+                    "requested format is not available for subtitles",
+                )
+            )
+        ]
+        if success and subtitle_warning_lines and task.options.subtitles.sub_format.strip():
+            raw = "\n".join(subtitle_warning_lines[-6:])
+            success = False
+        if success:
+            # yt-dlp may exit successfully while producing nothing (for example
+            # when all requested subtitle languages are absent). Treat that as
+            # an item failure so the user gets per-item feedback.
+            if not item_paths and subtitle_request_active(task.options.subtitles):
+                absences = [
+                    line for line in [*runtime.error_lines, *runtime.stdout_tail, *runtime.stderr_tail]
+                    if any(word in line.lower() for word in (
+                        "no subtitle", "no caption", "requested language", "not available",
+                        "warning", "unable to download subtitle",
+                    ))
+                ]
+                raw = "\n".join(absences[-8:]) if absences else (
+                    "yt-dlp finished without writing any subtitle files for the requested languages."
+                )
+                success = False
+            elif not item_paths and not item.output_paths and not task.options.raw_cli:
+                raw = "yt-dlp finished without producing an output file."
+                success = False
+        if success:
+            total_size = 0
+            for path_str in item_paths:
+                try:
+                    path = Path(path_str)
+                    if path.is_file():
+                        total_size += path.stat().st_size
+                except OSError:
+                    pass
+            completed_item = item.with_changes(
+                status=DownloadStatus.COMPLETED,
+                progress=100.0,
+                downloaded_bytes=total_size if total_size > 0 else item.downloaded_bytes,
+                total_bytes=total_size if total_size > 0 else item.total_bytes,
+                output_paths=item_paths,
+                error=None,
+                error_code=None,
+            )
+            runtime.item_states[position] = completed_item
+            runtime.output_paths.extend(p for p in item_paths if p not in runtime.output_paths)
+            self._remember_log(
+                task_id,
+                f"[Item {item.index}] Completed: {item.display_title}"
+                + (f" ({len(item_paths)} file(s))" if item_paths else ""),
+            )
+        else:
+            info = classify_error(
+                raw,
+                exit_code=exit_code if exit_code != 0 else 1,
+                timed_out=bool(process.timed_out),
+            )
+            # Manual subtitle selection falls back to automatic captions when
+            # the item turns out to have no manual track for that language.
+            if (
+                info.code in {"subtitles_unavailable", "subtitle_format_unsupported"}
+                and task.options.subtitles.effective_mode() == "manual"
+                and not runtime.item_fallback_used
+                and not task.options.subtitles.all_languages
+            ):
+                runtime.item_fallback_used = True
+                retrying = item.with_changes(
+                    status=DownloadStatus.EXTRACTING,
+                    progress=0.0,
+                    downloaded_bytes=0,
+                    total_bytes=None,
+                    error=None,
+                    error_code=None,
+                    output_paths=(),
+                )
+                runtime.item_states[position] = retrying
+                runtime.process = None
+                runtime.error_lines = []
+                self._remember_log(
+                    task_id,
+                    f"[Item {item.index}] No manual subtitles available; retrying with automatic captions.",
+                )
+                self._emit_playlist_item_update(task_id, runtime, persist=True)
+                QTimer.singleShot(
+                    0,
+                    lambda: self._launch_next_item(
+                        task_id, runtime, subtitle_override="auto"
+                    ),
+                )
+                return
+            message = f"{info.title}: {info.message}"
+            failed_item = self._mark_item_failed(item, message, info.code).with_changes(
+                output_paths=item_paths,
+            )
+            runtime.item_states[position] = failed_item
+            runtime.output_paths.extend(p for p in item_paths if p not in runtime.output_paths)
+            detail = info.detail or raw or message
+            for line in str(detail).splitlines()[-12:]:
+                self._remember_log(task_id, f"[Item {item.index}] {line}")
+            self._remember_log(
+                task_id,
+                f"[Item {item.index}] Failed: {message}",
+            )
+        runtime.process = None
+        runtime.item_position = position + 1
+        self._emit_playlist_item_update(task_id, runtime, persist=True)
+        if runtime.item_position >= len(runtime.item_states):
+            self._finish_playlist_task(task_id, runtime)
+        else:
+            QTimer.singleShot(0, lambda: self._launch_next_item(task_id, runtime))
+
+    def _finish_playlist_task(self, task_id: str, runtime: _Runtime) -> None:
+        task = self._tasks.get(task_id)
+        if task is None:
+            self._runtimes.pop(task_id, None)
+            self._dispatch()
+            return
+        if runtime.cancel_requested or task.status == DownloadStatus.CANCELLED:
+            self._runtimes.pop(task_id, None)
+            self._dispatch()
+            return
+        if self._runtimes.get(task_id) is runtime:
+            self._runtimes.pop(task_id, None)
+        items = tuple(runtime.item_states)
+        failed_items = [item for item in items if item.status == DownloadStatus.FAILED]
+        completed_items = [item for item in items if item.status == DownloadStatus.COMPLETED]
+        output_paths = tuple(dict.fromkeys(runtime.output_paths))
+        if not completed_items and failed_items:
+            first = failed_items[0]
+            detail_lines: list[str] = []
+            for item in failed_items:
+                detail_lines.append(f"Item {item.index} ({item.display_title}): {item.error or 'failed'}")
+            info = ErrorInfo(
+                code=first.error_code or "item_extraction_failed",
+                title="Playlist download failed",
+                message=(
+                    "No playlist items could be downloaded. "
+                    f"{failed_items[0].error or 'See the task log for per-item diagnostics.'}"
+                ),
+                hint="Review the per-item errors and the task log, check availability, then retry or select other items.",
+                retryable=first.error_code not in {
+                    "private_video", "video_unavailable", "playlist_unavailable",
+                    "unsupported_url", "age_restricted", "subtitles_unavailable",
+                    "subtitle_format_unsupported", "subtitle_conversion_failed",
+                },
+                detail="\n".join(detail_lines),
+            )
+            self._finalize_failure(task.with_changes(items=items), info, runtime=runtime)
+            self._dispatch()
+            return
+        error_summary: str | None = None
+        error_code: str | None = None
+        if failed_items:
+            error_code = "partial_failure"
+            error_summary = (
+                f"{len(failed_items)} of {len(items)} playlist item"
+                f"{'s' if len(items) != 1 else ''} failed. "
+                + "; ".join(
+                    f"Item {item.index}: {item.error or 'failed'}" for item in failed_items[:5]
+                )
+            )
+            if len(failed_items) > 5:
+                error_summary += f" (+{len(failed_items) - 5} more — see the task log)"
+        actual_size = 0
+        for path_str in output_paths:
+            try:
+                path = Path(path_str)
+                if path.is_file():
+                    actual_size += path.stat().st_size
+            except OSError:
+                continue
+        downloaded = actual_size if actual_size > 0 else task.downloaded_bytes
+        file_type = task.file_type
+        if output_paths:
+            suffix = Path(output_paths[0]).suffix.lower().lstrip(".")
+            if suffix:
+                file_type = suffix
+        if task.options.subtitles.skip_download:
+            file_type = "srt" if task.options.subtitles.convert_format.strip().lower() == "srt" else file_type
+        completed = task.with_changes(
+            status=DownloadStatus.COMPLETED,
+            progress=100.0,
+            downloaded_bytes=int(downloaded),
+            total_bytes=int(downloaded) if downloaded > 0 else task.total_bytes,
+            speed=None,
+            eta=0,
+            current_item=len(items),
+            total_items=len(items),
+            completed_at=utcnow(),
+            error=error_summary,
+            error_code=error_code,
+            output_paths=output_paths,
+            items=items,
+            file_type=file_type,
+            media_kind="audio" if task.options.audio_only else task.media_kind,
+        )
+        self._tasks[task_id] = completed
+        self._persist(completed)
+        logger.info(
+            "Playlist download completed",
+            extra={
+                "event": "download.completed",
+                "task_id": task_id,
+                "url": task.url,
+                "completed_items": len(completed_items),
+                "failed_items": len(failed_items),
+            },
+        )
+        self._bus.download_updated.emit(completed)
+        self._emit_stats_now()
+        count_note = f" · {len(output_paths)} files" if len(output_paths) != 1 else ""
+        if failed_items:
+            self._bus.notification.emit(
+                "warning",
+                "Playlist finished with errors",
+                f"{len(completed_items)} of {len(items)} items completed{count_note}.",
+            )
+        elif output_paths:
+            self._bus.notification.emit(
+                "success", "Playlist complete", f"{completed.display_title}{count_note}"
+            )
+        else:
+            self._bus.notification.emit(
+                "info", "yt-dlp finished", f"{completed.display_title} produced no output files."
+            )
+        self._dispatch()
+
     def _preflight(self, options: DownloadOptions, advanced: dict[str, Any]) -> None:
         """Fail fast with clear messages when FFmpeg is required but absent."""
 
         needs: list[str] = []
-        if options.audio_only:
-            needs.append("audio extraction")
-        if options.merge_output_format:
-            needs.append("merging formats into a container")
-        if options.recode_video:
-            needs.append("video recoding")
-        if options.remux_video:
-            needs.append("video remuxing")
-        if options.embed_thumbnail:
-            needs.append("thumbnail embedding")
-        if options.embed_metadata:
-            needs.append("metadata embedding")
+        subtitles_only = bool(options.subtitles.skip_download)
+        if not subtitles_only:
+            if options.audio_only:
+                needs.append("audio extraction")
+            if options.merge_output_format:
+                needs.append("merging formats into a container")
+            if options.recode_video:
+                needs.append("video recoding")
+            if options.remux_video:
+                needs.append("video remuxing")
+            if options.embed_thumbnail:
+                needs.append("thumbnail embedding")
+            if options.embed_metadata:
+                needs.append("metadata embedding")
         if options.subtitles.embed:
             needs.append("subtitle embedding")
         if options.subtitles.convert_format:
             needs.append("subtitle conversion")
         post_keys = {
-            "recode_video": "video recoding", "remux_video": "video remuxing",
-            "postprocessor_args": "FFmpeg post-processor arguments", "post_overwrites": "",
-            "split_chapters": "chapter splitting", "remove_chapters": "chapter removal",
-            "force_keyframes_at_cuts": "keyframe forcing", "use_postprocessor": "custom post-processors",
-            "sponsorblock_remove": "SponsorBlock removal", "convert_thumbnails": "thumbnail conversion",
-            "embed_chapters": "chapter embedding", "embed_info_json": "info JSON embedding",
-            "parse_metadata": "metadata parsing", "fixup": "FFmpeg fixups",
+            "" if subtitles_only else "recode_video": "video recoding",
+            "" if subtitles_only else "remux_video": "video remuxing",
+            "" if subtitles_only else "postprocessor_args": "FFmpeg post-processor arguments",
+            "post_overwrites": "",
+            "" if subtitles_only else "split_chapters": "chapter splitting",
+            "" if subtitles_only else "remove_chapters": "chapter removal",
+            "" if subtitles_only else "force_keyframes_at_cuts": "keyframe forcing",
+            "" if subtitles_only else "use_postprocessor": "custom post-processors",
+            "" if subtitles_only else "sponsorblock_remove": "SponsorBlock removal",
+            "" if subtitles_only else "convert_thumbnails": "thumbnail conversion",
+            "" if subtitles_only else "embed_chapters": "chapter embedding",
+            "" if subtitles_only else "embed_info_json": "info JSON embedding",
+            "" if subtitles_only else "parse_metadata": "metadata parsing",
+            "" if subtitles_only else "fixup": "FFmpeg fixups",
         }
         for key, label in post_keys.items():
             if not label:
@@ -627,13 +1354,19 @@ class DownloadManager(QObject):
         update = runtime.parser.feed(line)
         if update is None:
             return
-        if update.kind in {"progress", "item", "file"}:
+        if update.kind in {"progress", "item", "file", "subfile"}:
             if update.kind == "progress":
                 self._handle_progress(task_id, runtime, update)
             elif update.kind == "item":
                 self._handle_item(task_id, runtime, update)
             elif update.kind == "file":
                 self._handle_file(task_id, runtime, update)
+            elif update.kind == "subfile":
+                for path in update.filepaths:
+                    self._handle_file(
+                        task_id, runtime,
+                        ProgressUpdate(kind="file", raw=update.raw, filepath=path),
+                    )
             return
         cleaned = update.message or update.raw
         if update.kind == "error":
@@ -654,6 +1387,12 @@ class DownloadManager(QObject):
     def _handle_item(self, task_id: str, runtime: _Runtime, update: ProgressUpdate) -> None:
         task = self._tasks.get(task_id)
         if task is None or task.status == DownloadStatus.PAUSED:
+            return
+        if runtime.item_states:
+            # Playlist items are launched one process per selected entry, so
+            # yt-dlp's own playlist_index is not applicable here.
+            runtime.item_count = len(runtime.item_states)
+            runtime.item_index = runtime.item_position + 1
             return
         if runtime.item_index is not None and update.item_index is not None and update.item_index != runtime.item_index:
             runtime.completed_item_bytes += runtime.current_item_downloaded
@@ -682,6 +1421,9 @@ class DownloadManager(QObject):
         status_text = update.status or progress.status_text
         item_finished = status_text == "finished"
         if status_text == "error":
+            return
+        if runtime.item_states:
+            self._handle_playlist_progress(task_id, runtime, update, status_text)
             return
         count = runtime.item_count
         index = runtime.item_index
@@ -747,6 +1489,21 @@ class DownloadManager(QObject):
         if task is None or not path or path in runtime.output_paths:
             return
         runtime.output_paths.append(path)
+        if runtime.item_states:
+            if path not in runtime.current_item_paths:
+                runtime.current_item_paths.append(path)
+            position = runtime.item_position
+            if 0 <= position < len(runtime.item_states):
+                item = runtime.item_states[position]
+                paths = tuple(dict.fromkeys((*item.output_paths, path)))
+                runtime.item_states[position] = item.with_changes(output_paths=paths)
+                updated = task.with_changes(
+                    output_paths=tuple(runtime.output_paths),
+                    items=tuple(runtime.item_states),
+                )
+                self._tasks[task_id] = updated
+                self._bus.download_updated.emit(updated)
+            return
         updated = task.with_changes(output_paths=tuple(runtime.output_paths))
         self._tasks[task_id] = updated
         self._bus.download_updated.emit(updated)
@@ -766,7 +1523,38 @@ class DownloadManager(QObject):
             self._dispatch()
             return
         if exit_code == 0 and exit_status == "normal":
-            self._finalize_success(task, runtime)
+            sub_warning = [
+                line for line in [*runtime.stderr_tail, *runtime.stdout_tail, *runtime.error_lines]
+                if any(
+                    phrase in line.lower()
+                    for phrase in (
+                        "no subtitle format found matching",
+                        "no subtitle formats available",
+                    )
+                )
+            ]
+            if not runtime.output_paths and subtitle_request_active(task.options.subtitles) and not task.options.raw_cli:
+                absence = [
+                    line for line in [*runtime.error_lines, *runtime.stdout_tail, *runtime.stderr_tail]
+                    if any(
+                        phrase in line.lower()
+                        for phrase in (
+                            "no subtitle", "no caption", "requested language",
+                            "warning", "unable to download subtitle",
+                        )
+                    )
+                ]
+                raw = "\n".join(absence[-10:]) if absence else (
+                    "yt-dlp finished without writing any subtitle files for the requested languages."
+                )
+                info = classify_error(raw, exit_code=1, timed_out=False)
+                self._finalize_failure(task, info, runtime=runtime)
+            elif sub_warning and task.options.subtitles.sub_format.strip() and not runtime.output_paths:
+                raw = "\n".join(sub_warning[-6:])
+                info = classify_error(raw, exit_code=1, timed_out=False)
+                self._finalize_failure(task, info, runtime=runtime)
+            else:
+                self._finalize_success(task, runtime)
         else:
             raw = self._collect_error_text(runtime, exit_code)
             info = classify_error(raw, exit_code=exit_code, timed_out=bool(runtime.process and runtime.process.timed_out))
@@ -877,6 +1665,7 @@ class DownloadManager(QObject):
                 error=f"{info.title}: {info.message} Retrying in {max(1, round(delay))}s ({retry_number}/{policy.max_retries}).",
                 error_code=info.code,
                 output_paths=(),
+                items=_reset_download_items(task.items),
             )
             self._tasks[task.id] = pending
             if not self._queue.contains(task.id):
@@ -994,7 +1783,23 @@ class DownloadManager(QObject):
             process_key = f"download:{task_id}"
             if task.status == DownloadStatus.PAUSED:
                 self._pm.resume(process_key)
-            self._pm.terminate(process_key, grace_ms=3000)
+            if runtime.process is not None:
+                self._pm.terminate(process_key, grace_ms=3000)
+            if runtime.item_states:
+                cancelled_items = tuple(
+                    item.with_changes(
+                        status=DownloadStatus.CANCELLED,
+                        error="Cancelled by user.",
+                        error_code="cancelled",
+                    ) if item.status in {
+                        DownloadStatus.PENDING, DownloadStatus.EXTRACTING,
+                        DownloadStatus.DOWNLOADING, DownloadStatus.PROCESSING,
+                    } else item
+                    for item in runtime.item_states
+                )
+                runtime.item_states = list(cancelled_items)
+                cancelled = cancelled.with_changes(items=cancelled_items)
+                self._tasks[task_id] = cancelled
         self._persist(cancelled)
         self._bus.download_updated.emit(cancelled)
         self._emit_stats_now()
@@ -1024,6 +1829,7 @@ class DownloadManager(QObject):
             completed_at=None,
             retry_count=0,
             output_paths=(),
+            items=_reset_download_items(task.items),
         )
         self._tasks[task_id] = pending
         self._queue.enqueue(task_id)
@@ -1195,6 +2001,7 @@ class DownloadManager(QObject):
                 started_at=None,
                 completed_at=None,
                 output_paths=(),
+                items=_reset_download_items(task.items),
             )
             self._tasks[task_id] = pending
             self._persist(pending)

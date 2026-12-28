@@ -11,6 +11,7 @@ from ytdl_studio.database.database import Database
 from ytdl_studio.database.models import DownloadRecord
 from ytdl_studio.downloads.models import (
     ActivityPoint,
+    DownloadItem,
     DownloadOptions,
     DownloadStatus,
     DownloadTask,
@@ -33,6 +34,13 @@ def record_to_task(record: DownloadRecord) -> DownloadTask:
         output_paths = tuple(str(p) for p in json.loads(record.output_paths_json or "[]"))
     except (ValueError, TypeError):
         output_paths = ()
+    try:
+        raw_items = json.loads(getattr(record, "items_json", "[]") or "[]")
+    except (ValueError, TypeError):
+        raw_items = []
+    items = tuple(
+        DownloadItem.from_dict(item) for item in raw_items if isinstance(item, dict)
+    ) if isinstance(raw_items, list) else ()
     return DownloadTask(
         id=record.id,
         url=record.url,
@@ -61,6 +69,7 @@ def record_to_task(record: DownloadRecord) -> DownloadTask:
         duration=record.duration,
         file_type=record.file_type or "",
         media_kind=record.media_kind or "video",
+        items=items,
     )
 
 
@@ -95,6 +104,7 @@ def _apply_task(record: DownloadRecord, task: DownloadTask) -> None:
     record.retry_count = task.retry_count
     record.options_json = task.options.to_json()
     record.output_paths_json = json.dumps(list(task.output_paths), ensure_ascii=False)
+    record.items_json = json.dumps([item.to_dict() for item in task.items], ensure_ascii=False)
     record.duration = task.duration
     record.file_type = task.file_type
     record.media_kind = task.media_kind

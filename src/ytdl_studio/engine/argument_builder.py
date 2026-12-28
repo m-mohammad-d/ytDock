@@ -17,11 +17,21 @@ from ytdl_studio.core.config import DEFAULT_FORMAT, DEFAULT_OUTPUT_TEMPLATE
 from ytdl_studio.core.exceptions import ValidationError
 from ytdl_studio.downloads.format_selector import ytdlp_audio_quality
 from ytdl_studio.downloads.models import DownloadOptions
+from ytdl_studio.downloads.playlist_selection import (
+    canonicalize_playlist_items,
+    validate_playlist_options,
+)
+from ytdl_studio.downloads.subtitles import (
+    language_list_text,
+    normalize_language_list,
+    validate_subtitle_options,
+)
 from ytdl_studio.engine.options import build_advanced_args, clean_advanced_values
 from ytdl_studio.engine.progress_parser import (
     FILE_TEMPLATE,
     ITEM_TEMPLATE,
     PROGRESS_TEMPLATE,
+    SUBTITLE_FILE_TEMPLATE,
 )
 from ytdl_studio.utils.redaction import redact_args, redact_text
 
@@ -142,6 +152,7 @@ def build_managed_download_args(options: DownloadOptions, context: BuildContext)
         "--progress-template", PROGRESS_TEMPLATE,
         "--print", ITEM_TEMPLATE,
         "--print", FILE_TEMPLATE,
+        "--print", SUBTITLE_FILE_TEMPLATE,
         # --print implies --simulate and --quiet; explicitly restore real
         # downloads and normal stderr logging. Advanced/user arguments are
         # appended later, so an explicit --simulate there still takes effect.
@@ -166,36 +177,38 @@ def build_managed_download_args(options: DownloadOptions, context: BuildContext)
     if context.ffmpeg_path.strip():
         args.extend(["--ffmpeg-location", context.ffmpeg_path.strip()])
 
-    fmt = effective_format(options, context)
-    if fmt:
-        args.extend(["-f", fmt])
-    if options.format_sort.strip():
-        args.extend(["-S", options.format_sort.strip()])
-    if options.merge_output_format.strip():
-        args.extend(["--merge-output-format", options.merge_output_format.strip()])
-    if options.recode_video.strip():
-        args.extend(["--recode-video", options.recode_video.strip()])
-    if options.remux_video.strip():
-        args.extend(["--remux-video", options.remux_video.strip()])
+    subtitles_only = bool(options.subtitles.skip_download)
+    if not subtitles_only:
+        fmt = effective_format(options, context)
+        if fmt:
+            args.extend(["-f", fmt])
+        if options.format_sort.strip():
+            args.extend(["-S", options.format_sort.strip()])
+        if options.merge_output_format.strip():
+            args.extend(["--merge-output-format", options.merge_output_format.strip()])
+        if options.recode_video.strip():
+            args.extend(["--recode-video", options.recode_video.strip()])
+        if options.remux_video.strip():
+            args.extend(["--remux-video", options.remux_video.strip()])
 
-    if options.audio_only:
-        args.append("--extract-audio")
-        audio_format = options.audio_format.strip().lower()
-        if audio_format and audio_format != "best":
-            args.extend(["--audio-format", audio_format])
-        if options.audio_quality.strip() != "":
-            args.extend(["--audio-quality", ytdlp_audio_quality(options.audio_quality)])
+        if options.audio_only:
+            args.append("--extract-audio")
+            audio_format = options.audio_format.strip().lower()
+            if audio_format and audio_format != "best":
+                args.extend(["--audio-format", audio_format])
+            if options.audio_quality.strip() != "":
+                args.extend(["--audio-quality", ytdlp_audio_quality(options.audio_quality)])
 
-    if options.embed_thumbnail:
-        args.append("--embed-thumbnail")
-    if options.embed_metadata:
-        args.append("--embed-metadata")
-    if options.write_thumbnail:
-        args.append("--write-thumbnail")
-    if options.write_description:
-        args.append("--write-description")
-    if options.write_info_json:
-        args.append("--write-info-json")
+        if options.embed_thumbnail:
+            args.append("--embed-thumbnail")
+        if options.embed_metadata:
+            args.append("--embed-metadata")
+        if options.write_thumbnail:
+            args.append("--write-thumbnail")
+        if options.write_description:
+            args.append("--write-description")
+        if options.write_info_json:
+            args.append("--write-info-json")
 
     _append_subtitle_args(options, args)
     _append_playlist_args(options, args)
@@ -204,30 +217,58 @@ def build_managed_download_args(options: DownloadOptions, context: BuildContext)
 
 def _append_subtitle_args(options: DownloadOptions, args: list[str]) -> None:
     subs = options.subtitles
-    wants_files = subs.write_subs or subs.write_auto_subs or subs.embed or subs.all_languages
-    if not wants_files:
+    validate_subtitle_options(subs)
+    mode = (subs.mode or "").strip().lower()
+    if mode == "manual":
+        manual, auto = True, False
+    elif mode == "auto":
+        manual, auto = False, True
+    elif mode == "both":
+        manual, auto = True, True
+    else:
+        manual, auto = subs.write_subs, subs.write_auto_subs
+    if not manual and not auto and (subs.embed or subs.all_languages):
+        # Embedding / "all languages" without an explicit mode defaults to
+        # manual subtitles, preserving the legacy behavior.
+        manual = True
+    wants_files = manual or auto or subs.embed or subs.all_languages
+    if not wants_files and not subs.skip_download:
         return
-    args.append("--write-subs")
-    languages = "all" if subs.all_languages else (subs.languages.strip() or "en")
-    args.extend(["--sub-langs", languages])
-    if subs.write_auto_subs:
+
+    if manual:
+        args.append("--write-subs")
+    if auto:
         args.append("--write-auto-subs")
+    if wants_files:
+        if subs.all_languages:
+            languages = "all"
+        else:
+            tokens = normalize_language_list(subs.languages)
+            languages = language_list_text(tokens) if tokens else "en"
+        args.extend(["--sub-langs", languages])
+    if subs.skip_download:
+        args.append("--skip-download")
     if subs.embed:
         args.append("--embed-subs")
     if subs.sub_format.strip():
-        args.extend(["--sub-format", subs.sub_format.strip()])
+        args.extend(["--sub-format", subs.sub_format.strip().lower()])
     if subs.convert_format.strip():
-        args.extend(["--convert-subs", subs.convert_format.strip()])
+        args.extend(["--convert-subs", subs.convert_format.strip().lower()])
 
 
 def _append_playlist_args(options: DownloadOptions, args: list[str]) -> None:
     playlist = options.playlist
-    if playlist.items.strip():
-        args.extend(["--playlist-items", playlist.items.strip()])
-    if playlist.start is not None:
-        args.extend(["--playlist-start", str(int(playlist.start))])
-    if playlist.end is not None:
-        args.extend(["--playlist-end", str(int(playlist.end))])
+    selected = validate_playlist_options(playlist)
+    has_explicit = bool(playlist.items.strip() or playlist.selected_items)
+    if has_explicit:
+        selector = canonicalize_playlist_items(selected)
+        if selector:
+            args.extend(["--playlist-items", selector])
+    else:
+        if playlist.start is not None:
+            args.extend(["--playlist-start", str(int(playlist.start))])
+        if playlist.end is not None:
+            args.extend(["--playlist-end", str(int(playlist.end))])
     if playlist.reverse:
         args.append("--playlist-reverse")
     if playlist.random:

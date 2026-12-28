@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session, sessionmaker
 from ytdl_studio.core.exceptions import DatabaseError
 from ytdl_studio.database.models import Base
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 class Database:
@@ -58,12 +58,24 @@ class Database:
                     raise DatabaseError("This database requires a newer version of YTDL Studio.")
                 Base.metadata.create_all(connection)
                 if current < SCHEMA_VERSION:
+                    self._migrate(connection, current)
                     connection.execute(text(f"PRAGMA user_version = {SCHEMA_VERSION}"))
         except DatabaseError:
             self.engine.dispose()
             raise
         except Exception as exc:  # pragma: no cover - surfaced as domain error
             raise DatabaseError(f"Could not initialise database: {exc}") from exc
+
+    def _migrate(self, connection, current: int) -> None:
+        del current
+        columns = {
+            row[1]
+            for row in connection.execute(text("PRAGMA table_info(downloads)")).fetchall()
+        }
+        if "items_json" not in columns:
+            connection.execute(
+                text("ALTER TABLE downloads ADD COLUMN items_json TEXT NOT NULL DEFAULT '[]'")
+            )
 
     @contextmanager
     def session(self) -> Iterator[Session]:

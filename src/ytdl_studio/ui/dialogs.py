@@ -174,6 +174,18 @@ class TaskDetailDialog(QDialog):
         pl.addWidget(self.error_banner)
         body.addWidget(progress_card)
 
+        # Per-item playlist statuses
+        self.items_card = card()
+        il = QVBoxLayout(self.items_card)
+        il.setContentsMargins(16, 14, 16, 14)
+        il.setSpacing(8)
+        il.addWidget(label("Playlist items", "h3"))
+        self.items_container = QVBoxLayout()
+        self.items_container.setSpacing(6)
+        il.addLayout(self.items_container)
+        self.items_card.hide()
+        body.addWidget(self.items_card)
+
         # Details grid
         details_card = card()
         dl = QVBoxLayout(details_card)
@@ -235,7 +247,7 @@ class TaskDetailDialog(QDialog):
         ll.setContentsMargins(16, 14, 16, 14)
         ll.setSpacing(8)
         lhead = QHBoxLayout()
-        lhead.addWidget(label("Session log", "h3"), 1)
+        lhead.addWidget(label("Diagnostics / session log", "h3"), 1)
         self.log_count = label("", "faint")
         lhead.addWidget(self.log_count)
         ll.addLayout(lhead)
@@ -243,7 +255,7 @@ class TaskDetailDialog(QDialog):
         self.log_view.setReadOnly(True)
         self.log_view.setProperty("mono", "true")
         self.log_view.setMinimumHeight(170)
-        self.log_view.setPlaceholderText("Engine output for this download appears here while it runs in this session.")
+        self.log_view.setPlaceholderText("Raw yt-dlp output, warnings, errors and per-item diagnostics appear here.")
         self.log_view.setMaximumBlockCount(1500)
         ll.addWidget(self.log_view)
         self._log_count = 0
@@ -313,6 +325,7 @@ class TaskDetailDialog(QDialog):
             self.extra_badge.show()
 
         self._refresh_progress(task)
+        self._refresh_items(task)
         self._refresh_details(task)
         self._refresh_files(task)
         self._refresh_command(task)
@@ -387,8 +400,70 @@ class TaskDetailDialog(QDialog):
             self.error_message.setText(task.error)
             self.error_hint.setText("Use Retry to start this task again; resumed files keep their partial data.")
             self.error_banner.show()
+        elif status == DownloadStatus.COMPLETED and task.error_code == "partial_failure":
+            self.error_title.setText("Playlist finished with errors")
+            self.error_message.setText(task.error or "Some playlist items could not be downloaded.")
+            self.error_hint.setText("Successful items were kept. Open Diagnostics below for raw per-item yt-dlp output, or retry the playlist.")
+            self.error_banner.show()
         else:
             self.error_banner.hide()
+
+    def _refresh_items(self, task: DownloadTask) -> None:
+        while self.items_container.count():
+            item = self.items_container.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.deleteLater()
+        if not task.items:
+            self.items_card.hide()
+            return
+        self.items_card.show()
+        total = len(task.items)
+        completed = sum(1 for item in task.items if item.status == DownloadStatus.COMPLETED)
+        failed = sum(1 for item in task.items if item.status == DownloadStatus.FAILED)
+        summary = label(
+            f"{completed} completed · {failed} failed · {total} selected",
+            "faint", wrap=True,
+        )
+        self.items_container.addWidget(summary)
+        limit = 300
+        for entry in task.items[:limit]:
+            row = QFrame()
+            row_layout = QHBoxLayout(row)
+            row_layout.setContentsMargins(8, 5, 8, 5)
+            row_layout.setSpacing(8)
+            idx = label(f"{entry.index}", "field_label")
+            idx.setFixedWidth(36)
+            row_layout.addWidget(idx)
+            text_col = QVBoxLayout()
+            text_col.setSpacing(1)
+            title = label(entry.display_title, "muted", wrap=True)
+            title.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            text_col.addWidget(title)
+            detail_parts = [entry.status.label]
+            if entry.progress > 0 and entry.status.is_active:
+                detail_parts.append(f"{entry.progress:.0f}%")
+            if entry.total_bytes and entry.status == DownloadStatus.COMPLETED:
+                detail_parts.append(format_bytes(entry.total_bytes))
+            if entry.error:
+                detail_parts.append(entry.error)
+            detail = label(" · ".join(detail_parts), "faint", wrap=True)
+            detail.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            text_col.addWidget(detail)
+            row_layout.addLayout(text_col, 1)
+            tone = {
+                DownloadStatus.COMPLETED: "success",
+                DownloadStatus.FAILED: "danger",
+                DownloadStatus.CANCELLED: "warning",
+            }.get(entry.status, "muted")
+            badge = Badge(entry.status.label, tone)
+            row_layout.addWidget(badge, 0, Qt.AlignmentFlag.AlignTop)
+            self.items_container.addWidget(row)
+        if total > limit:
+            self.items_container.addWidget(label(
+                f"Showing the first {limit} of {total} items. See the Diagnostics log for the complete output.",
+                "faint", wrap=True,
+            ))
 
     def _refresh_details(self, task: DownloadTask) -> None:
         while self.details_grid.count():

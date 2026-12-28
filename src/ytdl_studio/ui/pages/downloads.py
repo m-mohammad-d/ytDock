@@ -542,7 +542,31 @@ class TaskRow(QWidget):
         )
         self.bar.setValue(int(t.progress))
         info = t.uploader or t.extractor
-        if t.status == Status.COMPLETED:
+        if t.items:
+            done = sum(1 for item in t.items if item.status == Status.COMPLETED)
+            failed = sum(1 for item in t.items if item.status == Status.FAILED)
+            if t.status == Status.COMPLETED:
+                self.status.setText(
+                    "Completed with errors" if failed else "Completed"
+                )
+                info = (
+                    f"{done}/{len(t.items)} items completed"
+                    + (f"   ·   {failed} failed" if failed else "")
+                    + f"   ·   {format_bytes(t.total_bytes or t.downloaded_bytes)}   ·   {format_timestamp(t.completed_at)}"
+                )
+            elif t.status == Status.FAILED:
+                info = t.error or "Playlist download failed. See diagnostics for details."
+            elif t.status == Status.CANCELLED:
+                info = t.error or "Cancelled by user."
+            else:
+                current = t.items[min(max((t.current_item or 1) - 1, 0), len(t.items) - 1)]
+                self.status.setText(
+                    f"{t.status.label} · item {min(t.current_item or 1, len(t.items))}/{len(t.items)}"
+                )
+                info = f"Item {current.index}: {current.display_title}"
+                if current.status == Status.DOWNLOADING or current.progress:
+                    info += f"   ·   {current.progress:.0f}%"
+        elif t.status == Status.COMPLETED:
             info = f"{t.effective_file_type.upper()}   ·   {format_bytes(t.total_bytes or t.downloaded_bytes)}   ·   {format_timestamp(t.completed_at)}"
         elif t.status in (Status.DOWNLOADING, Status.PAUSED):
             self.status.setText(f"{t.progress:.0f}%")

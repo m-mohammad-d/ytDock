@@ -16,11 +16,12 @@ from PySide6.QtWidgets import (
     QHeaderView,
     QLabel,
     QLineEdit,
+    QListWidget,
+    QListWidgetItem,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
     QSizePolicy,
-    QSpinBox,
     QTableWidget,
     QTableWidgetItem,
     QTabWidget,
@@ -60,6 +61,14 @@ from ytdl_studio.downloads.models import (
     DownloadOptions,
     PlaylistOptions,
     SubtitleOptions,
+)
+from ytdl_studio.downloads.playlist_selection import validate_playlist_options
+from ytdl_studio.downloads.subtitles import (
+    CONVERTIBLE_SUBTITLE_FORMATS,
+    normalize_language_list,
+    subtitle_format_choices,
+    validate_subtitle_options,
+    validate_subtitle_selection_against_tracks,
 )
 from ytdl_studio.engine.error_classifier import ErrorInfo
 from ytdl_studio.engine.metadata_extractor import FormatInfo, MediaMetadata
@@ -112,6 +121,12 @@ class NewDownloadPage(QWidget):
         self._resolution_buttons: dict[int | None, QPushButton] = {}
         self._quality_buttons: dict[str, QPushButton] = {}
         self._busy = False
+        self._playlist_entries: list = []
+        self._playlist_checked: set[int] = set()
+        self._playlist_user_cleared = False
+        self._syncing_playlist = False
+        self._syncing_sub_langs = False
+        self._syncing_sub_list = False
         self._inspect_timer = QTimer(self)
         self._inspect_timer.setSingleShot(True)
         self._inspect_timer.setInterval(550)
@@ -155,7 +170,7 @@ class NewDownloadPage(QWidget):
         root.addWidget(self._build_url_card())
         root.addWidget(self._build_format_row())
         root.addWidget(self._build_audio_row())
-        root.addWidget(self._build_playlist_row())
+        root.addWidget(self._build_extras_row())
         root.addWidget(self._build_advanced_card())
         root.addWidget(self._build_preview_card())
         root.addStretch(1)
@@ -328,20 +343,46 @@ class NewDownloadPage(QWidget):
         p_layout = QVBoxLayout(playlist_tab)
         p_layout.setContentsMargins(0, 8, 0, 0)
         p_layout.setSpacing(8)
-        self.entries_table = QTableWidget(0, 5)
-        self.entries_table.setHorizontalHeaderLabels(["#", "Title", "Duration", "Uploader", "URL"])
+        playlist_controls = QHBoxLayout()
+        playlist_controls.setSpacing(8)
+        self.playlist_search = QLineEdit()
+        self.playlist_search.setPlaceholderText("Search playlist titles, channels, IDs…")
+        self.playlist_search.setClearButtonEnabled(True)
+        self.playlist_sort_combo = QComboBox()
+        self.playlist_sort_combo.addItem("Sort: index (ascending)", "index")
+        self.playlist_sort_combo.addItem("Sort: index (descending)", "index_desc")
+        self.playlist_sort_combo.addItem("Sort: duration (shortest first)", "duration_asc")
+        self.playlist_sort_combo.addItem("Sort: duration (longest first)", "duration_desc")
+        self.playlist_select_all_button = QPushButton("Select all")
+        self.playlist_select_all_button.setProperty("variant", "secondary")
+        self.playlist_clear_button = QPushButton("Clear")
+        self.playlist_clear_button.setProperty("variant", "ghost")
+        playlist_controls.addWidget(self.playlist_search, 1)
+        playlist_controls.addWidget(self.playlist_sort_combo)
+        playlist_controls.addWidget(self.playlist_select_all_button)
+        playlist_controls.addWidget(self.playlist_clear_button)
+        p_layout.addLayout(playlist_controls)
+        self.entries_table = QTableWidget(0, 9)
+        self.entries_table.setHorizontalHeaderLabels([
+            "#", "Title", "Duration", "Uploader / channel", "Availability",
+            "Video ID", "Estimated size", "Thumbnail", "URL",
+        ])
         self.entries_table.verticalHeader().setVisible(False)
         self.entries_table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
         self.entries_table.setSelectionMode(QTableWidget.SelectionMode.SingleSelection)
         self.entries_table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
         self.entries_table.setShowGrid(False)
-        self.entries_table.setMinimumHeight(180)
+        self.entries_table.setMinimumHeight(220)
         self.entries_table.verticalHeader().setDefaultSectionSize(34)
         e_header = self.entries_table.horizontalHeader()
         e_header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         e_header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        e_header.setSectionResizeMode(4, QHeaderView.ResizeMode.Stretch)
+        e_header.setSectionResizeMode(8, QHeaderView.ResizeMode.Stretch)
         p_layout.addWidget(self.entries_table)
+        self.playlist_selection_summary = label("", "muted", wrap=True)
+        p_layout.addWidget(self.playlist_selection_summary)
+        self.playlist_selection_status = label("", "faint", wrap=True)
+        p_layout.addWidget(self.playlist_selection_status)
         self.entries_empty_label = label("", "faint", wrap=True)
         p_layout.addWidget(self.entries_empty_label)
         e_row = QHBoxLayout()
@@ -667,95 +708,72 @@ class NewDownloadPage(QWidget):
         shead.addWidget(IconTile("file_text", self._theme, color_key="cyan", tile_key="cyan_soft", size=32, icon_size=16))
         shead.addWidget(label("Subtitles", "h2"), 1)
         sl.addLayout(shead)
-        self.write_subs_check = QCheckBox("Write subtitle files")
-        self.write_auto_subs_check = QCheckBox("Include auto-generated subtitles")
+        self.write_subs_check = QCheckBox(self)
+        self.write_subs_check.hide()
+        self.write_auto_subs_check = QCheckBox(self)
+        self.write_auto_subs_check.hide()
+        self.subtitle_mode = QComboBox()
+        self.subtitle_mode.addItem("Off", "off")
+        self.subtitle_mode.addItem("Manual subtitles", "manual")
+        self.subtitle_mode.addItem("Auto-generated captions", "auto")
+        self.subtitle_mode.addItem("Manual + auto-generated", "both")
         self.all_subs_check = QCheckBox("All available languages")
         self.embed_subs_check = QCheckBox("Embed subtitles into video")
+        self.subs_only_check = QCheckBox("Subtitles only (skip video/audio)")
+        mode_row = QHBoxLayout()
+        mode_row.setSpacing(10)
+        mode_row.addWidget(label("Subtitle source", "field_label"))
+        mode_row.addWidget(self.subtitle_mode, 1)
+        sl.addLayout(mode_row)
         checks_row = QGridLayout()
         checks_row.setHorizontalSpacing(16)
         checks_row.setVerticalSpacing(6)
-        checks_row.addWidget(self.write_subs_check, 0, 0)
-        checks_row.addWidget(self.write_auto_subs_check, 0, 1)
-        checks_row.addWidget(self.all_subs_check, 1, 0)
-        checks_row.addWidget(self.embed_subs_check, 1, 1)
+        checks_row.addWidget(self.all_subs_check, 0, 0)
+        checks_row.addWidget(self.embed_subs_check, 0, 1)
+        checks_row.addWidget(self.subs_only_check, 1, 0, 1, 2)
         sl.addLayout(checks_row)
+        lang_header = QHBoxLayout()
+        lang_header.setSpacing(6)
+        lang_header.addWidget(label("Languages offered by this media", "field_label"), 1)
+        self.sub_select_all_button = QPushButton("All")
+        self.sub_select_all_button.setProperty("variant", "ghost")
+        self.sub_clear_button = QPushButton("Clear")
+        self.sub_clear_button.setProperty("variant", "ghost")
+        lang_header.addWidget(self.sub_select_all_button)
+        lang_header.addWidget(self.sub_clear_button)
+        sl.addLayout(lang_header)
+        self.subtitle_languages_list = QListWidget()
+        self.subtitle_languages_list.setMinimumHeight(112)
+        self.subtitle_languages_list.setToolTip("Inspect a link to list the real subtitle languages, manual/auto flags, and formats reported by yt-dlp.")
+        sl.addWidget(self.subtitle_languages_list)
         sgrid = QGridLayout()
         sgrid.setHorizontalSpacing(12)
         sgrid.setVerticalSpacing(9)
         sgrid.setColumnStretch(1, 1)
         self.sub_langs = QLineEdit()
         self.sub_langs.setProperty("mono", "true")
-        self.sub_langs.setPlaceholderText("en,es,fr or en.*,all")
+        self.sub_langs.setPlaceholderText("en,es,fr (or select languages above)")
         self.sub_langs.setText(self._app.settings.get_str("download.subtitle_languages", "en"))
-        self.sub_format = self._combo([("", "Any (best)")] + [(fmt, fmt.upper()) for fmt in SUPPORTED_SUBTITLE_FORMATS])
-        self.sub_convert = self._combo([("", "Keep original"), ("srt", "SRT"), ("vtt", "VTT"), ("ass", "ASS"), ("lrc", "LRC")])
-        sgrid.addWidget(label("Languages", "field_label"), 0, 0)
+        self.sub_format = self._combo(subtitle_format_choices())
+        self.sub_convert = self._combo(
+            [("", "Keep original")] + [(fmt, fmt.upper()) for fmt in CONVERTIBLE_SUBTITLE_FORMATS]
+        )
+        sgrid.addWidget(label("Selected codes", "field_label"), 0, 0)
         sgrid.addWidget(self.sub_langs, 0, 1)
         sgrid.addWidget(label("Preferred format", "field_label"), 1, 0)
         sgrid.addWidget(self.sub_format, 1, 1)
         sgrid.addWidget(label("Convert to", "field_label"), 2, 0)
         sgrid.addWidget(self.sub_convert, 2, 1)
         sl.addLayout(sgrid)
+        self.subtitle_status = label("", "faint", wrap=True)
+        sl.addWidget(self.subtitle_status)
 
         row.addWidget(audio_card, 1)
         row.addWidget(subs_card, 1)
         return row_widget
 
-    # -------------------------------------------------------------- playlist row
-    def _build_playlist_row(self) -> QWidget:
-        row_widget = QWidget()
-        row = QHBoxLayout(row_widget)
-        row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(16)
-
-        playlist_card = card()
-        pl = QVBoxLayout(playlist_card)
-        pl.setContentsMargins(18, 16, 18, 16)
-        pl.setSpacing(10)
-        phead = QHBoxLayout()
-        phead.addWidget(IconTile("list", self._theme, color_key="info", tile_key="info_soft", size=32, icon_size=16))
-        phead.addWidget(label("Playlist & selection", "h2"), 1)
-        pl.addLayout(phead)
-        pgrid = QGridLayout()
-        pgrid.setHorizontalSpacing(12)
-        pgrid.setVerticalSpacing(9)
-        pgrid.setColumnStretch(1, 1)
-        self.playlist_items = QLineEdit()
-        self.playlist_items.setProperty("mono", "true")
-        self.playlist_items.setPlaceholderText("1-5,8,last")
-        self.playlist_start = self._optional_spin(0, 100000, "Any")
-        self.playlist_end = self._optional_spin(0, 100000, "Any")
-        self.max_downloads = self._optional_spin(0, 100000, "No limit")
-        self.playlist_match = QLineEdit()
-        self.playlist_match.setProperty("mono", "true")
-        self.playlist_match.setPlaceholderText("duration < 3600 & view_count >? 1000")
-        self.download_archive = QLineEdit()
-        self.download_archive.setPlaceholderText("Optional archive file path (records downloaded IDs)")
-        pgrid.addWidget(label("Items", "field_label"), 0, 0)
-        pgrid.addWidget(self.playlist_items, 0, 1, 1, 3)
-        pgrid.addWidget(label("Start", "field_label"), 1, 0)
-        pgrid.addWidget(self.playlist_start, 1, 1)
-        pgrid.addWidget(label("End", "field_label"), 1, 2)
-        pgrid.addWidget(self.playlist_end, 1, 3)
-        pgrid.addWidget(label("Max downloads", "field_label"), 2, 0)
-        pgrid.addWidget(self.max_downloads, 2, 1)
-        pgrid.addWidget(label("Match filter", "field_label"), 3, 0)
-        pgrid.addWidget(self.playlist_match, 3, 1, 1, 3)
-        pgrid.addWidget(label("Download archive", "field_label"), 4, 0)
-        pgrid.addWidget(self.download_archive, 4, 1, 1, 3)
-        pl.addLayout(pgrid)
-        prow = QHBoxLayout()
-        prow.setSpacing(16)
-        self.playlist_reverse = QCheckBox("Reverse order")
-        self.playlist_random = QCheckBox("Shuffle order")
-        self.playlist_break = QCheckBox("Stop at first archived item")
-        self.playlist_ignore_errors = QCheckBox("Continue after item errors")
-        for check in (self.playlist_reverse, self.playlist_random, self.playlist_break, self.playlist_ignore_errors):
-            prow.addWidget(check)
-        prow.addStretch(1)
-        pl.addLayout(prow)
-        pl.addStretch(1)
-
+    # ---------------------------------------------------------------- extras row
+    def _build_extras_row(self) -> QFrame:
         extras_card = card()
         el = QVBoxLayout(extras_card)
         el.setContentsMargins(18, 16, 18, 16)
@@ -772,10 +790,7 @@ class NewDownloadPage(QWidget):
             el.addWidget(check)
         el.addWidget(label("Embedding requires FFmpeg. For subtitles, chapters, thumbnails and SponsorBlock, combine these with Advanced Options and per-task arguments below.", "faint", wrap=True))
         el.addStretch(1)
-
-        row.addWidget(playlist_card, 3)
-        row.addWidget(extras_card, 2)
-        return row_widget
+        return extras_card
 
     # ---------------------------------------------------------------- advanced
     def _build_advanced_card(self) -> QFrame:
@@ -859,14 +874,6 @@ class NewDownloadPage(QWidget):
             combo.addItem(text, value)
         return combo
 
-    def _optional_spin(self, minimum: int, maximum: int, zero_text: str) -> QSpinBox:
-        spin = QSpinBox()
-        spin.setRange(minimum, maximum)
-        spin.setValue(0)
-        spin.setSpecialValueText(zero_text)
-        spin.setMinimumWidth(90)
-        return spin
-
     def _icon_button(self, text: str, icon_name: str, variant: str, color_key: str, slot) -> IconButton:
         button = IconButton(text, icon_name, self._theme, color_key=color_key, variant=variant)
         button.clicked.connect(slot)
@@ -893,29 +900,27 @@ class NewDownloadPage(QWidget):
         self.write_thumbnail_check.toggled.connect(self._schedule_preview)
         self.write_description_check.toggled.connect(self._schedule_preview)
         self.write_info_json_check.toggled.connect(self._schedule_preview)
-        self.write_subs_check.toggled.connect(self._schedule_preview)
-        self.write_auto_subs_check.toggled.connect(self._on_auto_subs_toggled)
-        self.all_subs_check.toggled.connect(self._schedule_preview)
-        self.embed_subs_check.toggled.connect(self._schedule_preview)
-        self.sub_langs.textChanged.connect(self._schedule_preview)
-        self.sub_format.currentIndexChanged.connect(self._schedule_preview)
-        self.sub_convert.currentIndexChanged.connect(self._schedule_preview)
-        self.playlist_items.textChanged.connect(self._schedule_preview)
-        self.playlist_start.valueChanged.connect(self._schedule_preview)
-        self.playlist_end.valueChanged.connect(self._schedule_preview)
-        self.playlist_reverse.toggled.connect(self._schedule_preview)
-        self.playlist_random.toggled.connect(self._schedule_preview)
-        self.max_downloads.valueChanged.connect(self._schedule_preview)
-        self.playlist_match.textChanged.connect(self._schedule_preview)
-        self.playlist_break.toggled.connect(self._schedule_preview)
-        self.playlist_ignore_errors.toggled.connect(self._schedule_preview)
-        self.download_archive.textChanged.connect(self._schedule_preview)
+        self.subtitle_mode.currentIndexChanged.connect(self._on_subtitle_mode_changed)
+        self.all_subs_check.toggled.connect(self._on_subtitle_controls_changed)
+        self.embed_subs_check.toggled.connect(self._on_subtitle_controls_changed)
+        self.subs_only_check.toggled.connect(self._on_subtitle_controls_changed)
+        self.sub_langs.textChanged.connect(self._on_sub_langs_changed)
+        self.sub_format.currentIndexChanged.connect(self._on_subtitle_controls_changed)
+        self.sub_convert.currentIndexChanged.connect(self._on_subtitle_controls_changed)
+        self.subtitle_languages_list.itemChanged.connect(self._on_subtitle_list_changed)
+        self.sub_select_all_button.clicked.connect(self._select_all_subtitle_languages)
+        self.sub_clear_button.clicked.connect(self._clear_subtitle_languages)
+        self.playlist_search.textChanged.connect(self._on_playlist_search_changed)
+        self.playlist_sort_combo.currentIndexChanged.connect(self._on_playlist_sort_changed)
+        self.playlist_select_all_button.clicked.connect(self._select_all_playlist_items)
+        self.playlist_clear_button.clicked.connect(self._clear_playlist_selection)
         self.extra_args.textChanged.connect(self._schedule_preview)
         self.raw_cli_check.toggled.connect(self._on_raw_toggled)
         self.formats_table.itemSelectionChanged.connect(self._on_format_selection_changed)
         self.formats_table.cellDoubleClicked.connect(lambda row, col: self._use_selected_format())
         self.entries_table.itemSelectionChanged.connect(self._on_entry_selection_changed)
         self.entries_table.cellDoubleClicked.connect(lambda row, col: self._use_selected_entry())
+        self.entries_table.itemChanged.connect(self._on_entry_item_changed)
 
         self._app.metadata_extractor.finished.connect(self._on_metadata_finished)
         self._app.metadata_extractor.failed.connect(self._on_metadata_failed)
@@ -1262,8 +1267,8 @@ class NewDownloadPage(QWidget):
         self._schedule_preview()
 
     def _on_auto_subs_toggled(self, checked: bool) -> None:
-        if checked and not self.write_subs_check.isChecked():
-            self.write_subs_check.setChecked(True)
+        # Kept for compatibility; subtitle mode is now chosen explicitly.
+        del checked
         self._schedule_preview()
 
     def _apply_enabled_state(self) -> None:
@@ -1296,6 +1301,7 @@ class NewDownloadPage(QWidget):
         self.audio_format.setEnabled(structured and audio_only)
         self.embed_thumbnail_check.setEnabled(structured)
         self.extra_args.setEnabled(True)
+        self._update_subtitle_controls_state()
         self._update_audio_hint()
 
     def _on_raw_toggled(self, checked: bool) -> None:
@@ -1661,6 +1667,25 @@ class NewDownloadPage(QWidget):
         self._last_inspection_error = None
         self._quality_fallback_message = ""
         self.meta_thumb.clear()
+        self._playlist_entries = []
+        self._playlist_checked = set()
+        self._playlist_user_cleared = False
+        if hasattr(self, "entries_table"):
+            self._syncing_playlist = True
+            self.entries_table.blockSignals(True)
+            self.entries_table.setRowCount(0)
+            self.entries_table.blockSignals(False)
+            self._syncing_playlist = False
+            self._update_playlist_selection_ui()
+        if hasattr(self, "subtitle_languages_list"):
+            self._syncing_sub_list = True
+            self.subtitle_languages_list.blockSignals(True)
+            self.subtitle_languages_list.clear()
+            self.subtitle_languages_list.blockSignals(False)
+            self._syncing_sub_list = False
+            self._set_subtitle_format_choices(())
+            self._update_subtitle_controls_state()
+            self._update_subtitle_status()
         self._set_meta_state("idle")
         self.meta_idle_text.setText(
             "Press “Inspect link” to fetch the title, available formats, and playlist entries with yt-dlp before downloading."
@@ -1736,25 +1761,11 @@ class NewDownloadPage(QWidget):
         self.meta_tabs.setTabText(0, f"Formats ({len(meta.formats)})")
         self._on_format_selection_changed()
 
-        # Playlist table
-        self.entries_table.setRowCount(0)
-        for entry in meta.entries:
-            row = self.entries_table.rowCount()
-            self.entries_table.insertRow(row)
-            values = [str(entry.index), entry.title, format_duration(entry.duration) if entry.duration else "—", entry.uploader or "—", entry.url or "—"]
-            for column, value in enumerate(values):
-                item = QTableWidgetItem(str(value))
-                if column == 0:
-                    item.setData(Qt.ItemDataRole.UserRole, entry)
-                self.entries_table.setItem(row, column, item)
+        # Subtitles + playlist tables
+        self._populate_subtitle_languages_from_metadata(meta)
+        self._populate_entries_table(meta)
         count = len(meta.entries)
         self.meta_tabs.setTabText(1, f"Playlist ({count})" if meta.is_playlist else "Playlist")
-        if count:
-            self.entries_empty_label.setText(f"{count} playlist entr{'y' if count == 1 else 'ies'} listed. Use an entry's direct link to download it on its own.")
-        else:
-            self.entries_empty_label.setText("This link resolves to a single media item — no playlist entries.")
-        self.use_entry_button.setEnabled(False)
-        self.load_entries_button.setEnabled(bool(meta.entries))
 
         # Details tab
         self._clear_layout(self.details_grid)
@@ -1827,7 +1838,7 @@ class NewDownloadPage(QWidget):
         entry = item.data(Qt.ItemDataRole.UserRole)
         url = getattr(entry, "url", "")
         if not url:
-            self.action_status.setText("This entry has no direct URL; inspect the playlist URL directly or use playlist items.")
+            self.action_status.setText("This entry has no direct URL; inspect the playlist URL directly.")
             return
         self.url_edit.setPlainText(url)
         self.action_status.setText("Loaded the selected playlist entry as a link.")
@@ -1837,10 +1848,510 @@ class NewDownloadPage(QWidget):
             return
         urls = [entry.url for entry in self._metadata.entries if entry.url]
         if not urls:
-            self.action_status.setText("No direct entry URLs were reported. Use Playlist items (e.g. 1-5) instead.")
+            self.action_status.setText("No direct entry URLs were reported. Tick playlist entries in the Playlist tab instead.")
             return
         self.url_edit.setPlainText("\n".join(urls))
         self.action_status.setText(f"Loaded {len(urls)} playlist entries into the link box.")
+
+    # ---------------------------------------------------------------- subtitles
+    def _set_subtitle_format_choices(self, formats) -> None:
+        current = str(self.sub_format.currentData() or "")
+        self.sub_format.blockSignals(True)
+        self.sub_format.clear()
+        for value, text in subtitle_format_choices(formats):
+            self.sub_format.addItem(text, value)
+        index = self.sub_format.findData(current)
+        self.sub_format.setCurrentIndex(index if index >= 0 else 0)
+        self.sub_format.blockSignals(False)
+
+    def _populate_subtitle_languages_from_metadata(self, meta: MediaMetadata) -> None:
+        tracks = list(meta.subtitle_tracks)
+        self._set_subtitle_format_choices(meta.subtitle_formats)
+        try:
+            desired_raw = normalize_language_list(self.sub_langs.text())
+        except ValidationError:
+            desired_raw = ()
+        desired = {code.lower() for code in desired_raw}
+        self._syncing_sub_list = True
+        self.subtitle_languages_list.blockSignals(True)
+        self.subtitle_languages_list.clear()
+        try:
+            for track in tracks:
+                item = QListWidgetItem(track.description)
+                item.setData(Qt.ItemDataRole.UserRole, track.language)
+                item.setToolTip(
+                    f"{track.label} — {track.kind_label}"
+                    + (f" — formats: {', '.join(fmt.upper() for fmt in track.formats)}" if track.formats else "")
+                )
+                flags = item.flags() | Qt.ItemFlag.ItemIsUserCheckable
+                item.setFlags(flags)
+                checked = track.language.lower() in desired
+                item.setCheckState(
+                    Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+                )
+                self.subtitle_languages_list.addItem(item)
+        finally:
+            self.subtitle_languages_list.blockSignals(False)
+            self._syncing_sub_list = False
+        if not tracks:
+            self.subtitle_languages_list.setToolTip(
+                "No subtitle languages were reported for this link. For playlists, languages are checked per item during download."
+            )
+        else:
+            available = ", ".join(track.language for track in tracks[:10])
+            more = "…" if len(tracks) > 10 else ""
+            self.subtitle_languages_list.setToolTip(
+                f"Languages reported by yt-dlp: {available}{more}"
+            )
+        self._update_subtitle_controls_state()
+        self._update_subtitle_status()
+
+    def _sync_subtitle_list_from_line_edit(self) -> None:
+        try:
+            codes = normalize_language_list(self.sub_langs.text())
+        except ValidationError:
+            return
+        selected = {code.lower() for code in codes}
+        self._syncing_sub_list = True
+        self.subtitle_languages_list.blockSignals(True)
+        try:
+            for row in range(self.subtitle_languages_list.count()):
+                item = self.subtitle_languages_list.item(row)
+                code = str(item.data(Qt.ItemDataRole.UserRole) or "").lower()
+                checked = code in selected
+                item.setCheckState(
+                    Qt.CheckState.Checked if checked else Qt.CheckState.Unchecked
+                )
+        finally:
+            self.subtitle_languages_list.blockSignals(False)
+            self._syncing_sub_list = False
+
+    def _checked_subtitle_codes(self) -> list[str]:
+        codes: list[str] = []
+        for row in range(self.subtitle_languages_list.count()):
+            item = self.subtitle_languages_list.item(row)
+            if item.checkState() == Qt.CheckState.Checked:
+                code = str(item.data(Qt.ItemDataRole.UserRole) or "").strip()
+                if code and code not in codes:
+                    codes.append(code)
+        return codes
+
+    def _sync_subtitle_line_edit_from_list(self) -> None:
+        codes = self._checked_subtitle_codes()
+        self._syncing_sub_langs = True
+        self.sub_langs.blockSignals(True)
+        self.sub_langs.setText(",".join(codes))
+        self.sub_langs.blockSignals(False)
+        self._syncing_sub_langs = False
+
+    def _on_subtitle_list_changed(self, _item: QListWidgetItem) -> None:
+        if self._syncing_sub_list:
+            return
+        self._sync_subtitle_line_edit_from_list()
+        self._update_subtitle_status()
+        self._schedule_preview()
+
+    def _on_sub_langs_changed(self, _text: str) -> None:
+        if self._syncing_sub_langs:
+            return
+        if self.subtitle_languages_list.count():
+            self._sync_subtitle_list_from_line_edit()
+        self._update_subtitle_status()
+        self._schedule_preview()
+
+    def _select_all_subtitle_languages(self) -> None:
+        codes: list[str] = []
+        self._syncing_sub_list = True
+        self.subtitle_languages_list.blockSignals(True)
+        try:
+            for row in range(self.subtitle_languages_list.count()):
+                item = self.subtitle_languages_list.item(row)
+                item.setCheckState(Qt.CheckState.Checked)
+                code = str(item.data(Qt.ItemDataRole.UserRole) or "").strip()
+                if code:
+                    codes.append(code)
+        finally:
+            self.subtitle_languages_list.blockSignals(False)
+            self._syncing_sub_list = False
+        if codes:
+            self._syncing_sub_langs = True
+            self.sub_langs.blockSignals(True)
+            self.sub_langs.setText(",".join(codes))
+            self.sub_langs.blockSignals(False)
+            self._syncing_sub_langs = False
+        self._update_subtitle_status()
+        self._schedule_preview()
+
+    def _clear_subtitle_languages(self) -> None:
+        self._syncing_sub_list = True
+        self.subtitle_languages_list.blockSignals(True)
+        try:
+            for row in range(self.subtitle_languages_list.count()):
+                self.subtitle_languages_list.item(row).setCheckState(Qt.CheckState.Unchecked)
+        finally:
+            self.subtitle_languages_list.blockSignals(False)
+            self._syncing_sub_list = False
+        self._syncing_sub_langs = True
+        self.sub_langs.blockSignals(True)
+        self.sub_langs.clear()
+        self.sub_langs.blockSignals(False)
+        self._syncing_sub_langs = False
+        self._update_subtitle_status()
+        self._schedule_preview()
+
+    def _current_subtitle_options(self) -> SubtitleOptions:
+        mode = str(self.subtitle_mode.currentData() or "off")
+        if mode == "manual":
+            write_subs, write_auto, stored_mode = True, False, "manual"
+        elif mode == "auto":
+            write_subs, write_auto, stored_mode = False, True, "auto"
+        elif mode == "both":
+            write_subs, write_auto, stored_mode = True, True, "both"
+        else:
+            write_subs, write_auto, stored_mode = False, False, ""
+        return SubtitleOptions(
+            write_subs=write_subs,
+            write_auto_subs=write_auto,
+            languages=self.sub_langs.text().strip() or "en",
+            all_languages=self.all_subs_check.isChecked(),
+            embed=self.embed_subs_check.isChecked(),
+            sub_format=str(self.sub_format.currentData() or ""),
+            convert_format=str(self.sub_convert.currentData() or ""),
+            mode=stored_mode,
+            skip_download=self.subs_only_check.isChecked(),
+        )
+
+    def _on_subtitle_mode_changed(self, *_args) -> None:
+        self._on_subtitle_controls_changed()
+
+    def _on_subtitle_controls_changed(self, *_args) -> None:
+        # Keep the legacy checkbox attributes synchronized for compatibility.
+        mode = str(self.subtitle_mode.currentData() or "off")
+        self.write_subs_check.blockSignals(True)
+        self.write_auto_subs_check.blockSignals(True)
+        self.write_subs_check.setChecked(mode in {"manual", "both"})
+        self.write_auto_subs_check.setChecked(mode in {"auto", "both"})
+        self.write_subs_check.blockSignals(False)
+        self.write_auto_subs_check.blockSignals(False)
+        self._update_subtitle_controls_state()
+        self._update_subtitle_status()
+        self._schedule_preview()
+
+    def _update_subtitle_controls_state(self) -> None:
+        if not hasattr(self, "subtitle_mode"):
+            return
+        mode = str(self.subtitle_mode.currentData() or "off")
+        active = mode != "off"
+        raw = self.raw_cli_check.isChecked()
+        structured = not raw
+        all_languages = self.all_subs_check.isChecked()
+        self.all_subs_check.setEnabled(structured and active)
+        self.embed_subs_check.setEnabled(structured and active)
+        self.subs_only_check.setEnabled(structured and (active or self.subs_only_check.isChecked()))
+        self.subtitle_languages_list.setEnabled(structured and active and not all_languages)
+        self.sub_langs.setEnabled(structured and active and not all_languages)
+        self.sub_format.setEnabled(structured and active)
+        self.sub_convert.setEnabled(structured and active)
+        self.sub_select_all_button.setEnabled(structured and active and not all_languages)
+        self.sub_clear_button.setEnabled(structured and active and not all_languages)
+
+    def _update_subtitle_status(self) -> None:
+        if not hasattr(self, "subtitle_status"):
+            return
+        if self.raw_cli_check.isChecked():
+            self.subtitle_status.setText("Raw CLI mode: subtitle options below are ignored; include flags in Per-task arguments.")
+            self.subtitle_status.setStyleSheet("")
+            return
+        options = self._current_subtitle_options()
+        mode = str(self.subtitle_mode.currentData() or "off")
+        try:
+            validate_subtitle_options(options)
+        except ValidationError as exc:
+            self.subtitle_status.setText(exc.message)
+            self.subtitle_status.setStyleSheet(f"color: {self._theme.color('danger')};")
+            return
+        if mode == "off" and not (options.all_languages or options.embed or options.convert_format):
+            self.subtitle_status.setText("No subtitle download requested.")
+            self.subtitle_status.setStyleSheet("")
+            return
+        meta = self._metadata
+        if meta is not None and not (meta.is_playlist or meta.entries):
+            try:
+                note = validate_subtitle_selection_against_tracks(
+                    options, meta.subtitle_tracks, meta.subtitle_formats
+                )
+            except ValidationError as exc:
+                self.subtitle_status.setText(exc.message)
+                self.subtitle_status.setStyleSheet(f"color: {self._theme.color('danger')};")
+                return
+            if note:
+                self.subtitle_status.setText(note)
+                self.subtitle_status.setStyleSheet(f"color: {self._theme.color('warning')};")
+                return
+            if not meta.subtitle_tracks:
+                self.subtitle_status.setText("No subtitle languages reported for this media.")
+                self.subtitle_status.setStyleSheet("")
+                return
+        elif meta is not None and meta.is_playlist:
+            self.subtitle_status.setText(
+                "Subtitle languages and formats are resolved for each selected playlist item during download."
+            )
+            self.subtitle_status.setStyleSheet("")
+            return
+        if options.all_languages:
+            text = "Will request all available languages."
+        else:
+            codes = normalize_language_list(options.languages)
+            text = "Languages: " + (", ".join(codes) if codes else "en")
+            if options.skip_download:
+                text += " · subtitles only (video skipped)"
+            if options.convert_format:
+                text += f" · convert to {options.convert_format.upper()}"
+        self.subtitle_status.setText(text)
+        self.subtitle_status.setStyleSheet("")
+
+    # ------------------------------------------------------------------ playlist
+    def _playlist_unavailable_map(self) -> dict[int, str]:
+        unavailable: dict[int, str] = {}
+        for entry in self._playlist_entries:
+            if getattr(entry, "is_unavailable", False):
+                unavailable[int(entry.index)] = getattr(entry, "unavailable_reason", "") or "unavailable"
+        return unavailable
+
+    def _playlist_total(self) -> int | None:
+        if not self._playlist_entries:
+            return None
+        return max(max(int(e.index) for e in self._playlist_entries), len(self._playlist_entries))
+
+    def _populate_entries_table(self, meta: MediaMetadata) -> None:
+        entries = list(meta.entries)
+        self._playlist_entries = entries
+        self._playlist_user_cleared = False
+        self._playlist_checked = {
+            int(entry.index)
+            for entry in entries
+            if not getattr(entry, "is_unavailable", False)
+        }
+        self._render_playlist_rows()
+        self._update_playlist_selection_ui()
+
+    def _entry_sort_key(self, entry, mode: str):
+        duration = getattr(entry, "duration", None)
+        has_duration = duration is not None
+        index = int(getattr(entry, "index", 0))
+        if mode == "index_desc":
+            return (-index,)
+        if mode in {"duration_asc", "duration_desc"}:
+            value = float(duration) if has_duration else 0.0
+            if mode == "duration_asc":
+                return (0 if has_duration else 1, value, index)
+            return (0 if has_duration else 1, -value, index)
+        return (index,)
+
+    def _render_playlist_rows(self) -> None:
+        if not hasattr(self, "entries_table"):
+            return
+        self._syncing_playlist = True
+        self.entries_table.blockSignals(True)
+        self.entries_table.setRowCount(0)
+        try:
+            entries = list(self._playlist_entries)
+            search = self.playlist_search.text().strip().lower()
+            if search:
+                def matches(entry) -> bool:
+                    haystack = " ".join([
+                        str(getattr(entry, "title", "") or ""),
+                        str(getattr(entry, "uploader", "") or ""),
+                        str(getattr(entry, "channel", "") or ""),
+                        str(getattr(entry, "media_id", "") or ""),
+                        str(getattr(entry, "url", "") or ""),
+                        str(getattr(entry, "availability_label", "") or ""),
+                    ]).lower()
+                    return search in haystack
+                entries = [entry for entry in entries if matches(entry)]
+            mode = str(self.playlist_sort_combo.currentData() or "index")
+            if mode == "index_desc":
+                entries.sort(key=lambda e: self._entry_sort_key(e, mode))
+            elif mode in {"duration_asc", "duration_desc"}:
+                entries.sort(key=lambda e: self._entry_sort_key(e, mode))
+            else:
+                entries.sort(key=lambda e: int(getattr(e, "index", 0)))
+            for entry in entries:
+                row = self.entries_table.rowCount()
+                self.entries_table.insertRow(row)
+                index = int(getattr(entry, "index", row + 1))
+                unavailable = bool(getattr(entry, "is_unavailable", False))
+                index_item = QTableWidgetItem(str(index))
+                index_item.setData(Qt.ItemDataRole.UserRole, entry)
+                flags = index_item.flags() | Qt.ItemFlag.ItemIsUserCheckable
+                if unavailable:
+                    flags &= ~Qt.ItemFlag.ItemIsUserCheckable
+                index_item.setFlags(flags)
+                if not unavailable and index in self._playlist_checked:
+                    index_item.setCheckState(Qt.CheckState.Checked)
+                else:
+                    index_item.setCheckState(Qt.CheckState.Unchecked)
+                reason = getattr(entry, "unavailable_reason", "")
+                if unavailable:
+                    index_item.setToolTip(f"Unavailable: {reason or 'not downloadable'}")
+                self.entries_table.setItem(row, 0, index_item)
+                duration = getattr(entry, "duration", None)
+                size = getattr(entry, "estimated_size", None)
+                thumbnail = getattr(entry, "thumbnail_url", "")
+                uploader = getattr(entry, "uploader", "") or getattr(entry, "channel", "") or "—"
+                values = [
+                    str(getattr(entry, "title", "") or "—"),
+                    format_duration(duration) if duration else "—",
+                    uploader or "—",
+                    entry.availability_label if hasattr(entry, "availability_label") else (getattr(entry, "availability", "") or "Available"),
+                    str(getattr(entry, "media_id", "") or "—"),
+                    format_bytes(size) if size else "—",
+                    "available" if thumbnail else "—",
+                    str(getattr(entry, "url", "") or "—"),
+                ]
+                for offset, value in enumerate(values, start=1):
+                    cell = QTableWidgetItem(str(value))
+                    if offset == 1:
+                        title = getattr(entry, "title", "") or ""
+                        tip = title
+                        if unavailable:
+                            tip = f"{title}\nUnavailable: {reason or 'not downloadable'}"
+                        cell.setToolTip(tip)
+                    elif offset == 4:
+                        cell.setToolTip(getattr(entry, "availability_label", "") or "")
+                    elif offset == 7:
+                        cell.setToolTip(thumbnail)
+                    self.entries_table.setItem(row, offset, cell)
+        finally:
+            self.entries_table.blockSignals(False)
+            self._syncing_playlist = False
+        count = len(self._playlist_entries)
+        if count:
+            self.entries_empty_label.setText(
+                f"{count} playlist entr{'y' if count == 1 else 'ies'} listed. "
+                "Tick items to download or use an entry's direct link. "
+                "Unavailable items cannot be selected."
+            )
+        else:
+            self.entries_empty_label.setText(
+                "This link resolves to a single media item — no playlist entries."
+            )
+        self.use_entry_button.setEnabled(False)
+        self.load_entries_button.setEnabled(bool(self._playlist_entries))
+
+    def _update_playlist_selection_ui(self) -> None:
+        if not hasattr(self, "playlist_selection_summary"):
+            return
+        entries = self._playlist_entries
+        if not entries:
+            self.playlist_selection_summary.setText("")
+            self.playlist_selection_status.setText("")
+            return
+        selected_entries = [
+            entry for entry in entries
+            if int(entry.index) in self._playlist_checked
+            and not getattr(entry, "is_unavailable", False)
+        ]
+        total = len(entries)
+        selected = len(selected_entries)
+        estimated = sum(
+            int(getattr(entry, "estimated_size", 0) or 0) for entry in selected_entries
+        )
+        parts = [f"Selected {selected} of {total} item{'s' if total != 1 else ''}"]
+        if estimated:
+            parts.append(f"estimated size ~{format_bytes(estimated)}")
+        missing_sizes = sum(
+            1 for entry in selected_entries
+            if not getattr(entry, "estimated_size", None)
+        )
+        if selected and missing_sizes:
+            parts.append(f"{missing_sizes} size unknown")
+        unavailable_count = sum(
+            1 for entry in entries if getattr(entry, "is_unavailable", False)
+        )
+        if unavailable_count:
+            parts.append(f"{unavailable_count} unavailable")
+        self.playlist_selection_summary.setText(" · ".join(parts))
+        if self._playlist_user_cleared or not self._playlist_checked:
+            self.playlist_selection_status.setText(
+                "Select at least one playlist item to download."
+            )
+            self.playlist_selection_status.setStyleSheet(
+                f"color: {self._theme.color('danger')};"
+            )
+            return
+        self.playlist_selection_status.setText("Selection is valid.")
+        self.playlist_selection_status.setStyleSheet(
+            f"color: {self._theme.color('text_faint')};"
+        )
+
+    def _set_playlist_checked(self, checked: set[int], *, user_cleared: bool = False) -> None:
+        self._playlist_checked = {
+            int(entry.index)
+            for entry in self._playlist_entries
+            if int(entry.index) in checked and not getattr(entry, "is_unavailable", False)
+        }
+        self._playlist_user_cleared = user_cleared
+
+    def _sync_entries_checkboxes(self) -> None:
+        self._syncing_playlist = True
+        self.entries_table.blockSignals(True)
+        try:
+            for row in range(self.entries_table.rowCount()):
+                item = self.entries_table.item(row, 0)
+                if item is None:
+                    continue
+                entry = item.data(Qt.ItemDataRole.UserRole)
+                if entry is None or getattr(entry, "is_unavailable", False):
+                    continue
+                index = int(entry.index)
+                item.setCheckState(
+                    Qt.CheckState.Checked
+                    if index in self._playlist_checked
+                    else Qt.CheckState.Unchecked
+                )
+        finally:
+            self.entries_table.blockSignals(False)
+            self._syncing_playlist = False
+
+    def _on_entry_item_changed(self, item: QTableWidgetItem) -> None:
+        if self._syncing_playlist or item.column() != 0:
+            return
+        entry = item.data(Qt.ItemDataRole.UserRole)
+        if entry is None or getattr(entry, "is_unavailable", False):
+            return
+        index = int(entry.index)
+        if item.checkState() == Qt.CheckState.Checked:
+            self._playlist_checked.add(index)
+            self._playlist_user_cleared = False
+        else:
+            self._playlist_checked.discard(index)
+        self._update_playlist_selection_ui()
+        self._schedule_preview()
+
+    def _on_playlist_search_changed(self, _text: str) -> None:
+        if self._playlist_entries:
+            self._render_playlist_rows()
+
+    def _on_playlist_sort_changed(self, *_args) -> None:
+        if self._playlist_entries:
+            self._render_playlist_rows()
+
+    def _select_all_playlist_items(self) -> None:
+        available = {
+            int(e.index) for e in self._playlist_entries
+            if not getattr(e, "is_unavailable", False)
+        }
+        self._set_playlist_checked(available, user_cleared=False)
+        self._sync_entries_checkboxes()
+        self._update_playlist_selection_ui()
+        self._schedule_preview()
+
+    def _clear_playlist_selection(self) -> None:
+        self._set_playlist_checked(set(), user_cleared=True)
+        self._sync_entries_checkboxes()
+        self._update_playlist_selection_ui()
+        self._schedule_preview()
 
     # --------------------------------------------------------------------- audio
     def _refresh_ffmpeg_state(self) -> None:
@@ -1990,26 +2501,12 @@ class NewDownloadPage(QWidget):
             write_thumbnail=self.write_thumbnail_check.isChecked(),
             write_description=self.write_description_check.isChecked(),
             write_info_json=self.write_info_json_check.isChecked(),
-            subtitles=SubtitleOptions(
-                write_subs=self.write_subs_check.isChecked(),
-                write_auto_subs=self.write_auto_subs_check.isChecked(),
-                languages=self.sub_langs.text().strip() or "en",
-                all_languages=self.all_subs_check.isChecked(),
-                embed=self.embed_subs_check.isChecked(),
-                sub_format=str(self.sub_format.currentData() or ""),
-                convert_format=str(self.sub_convert.currentData() or ""),
-            ),
+            subtitles=self._current_subtitle_options(),
             playlist=PlaylistOptions(
-                items=self.playlist_items.text().strip(),
-                start=int(self.playlist_start.value()) or None,
-                end=int(self.playlist_end.value()) or None,
-                reverse=self.playlist_reverse.isChecked(),
-                random=self.playlist_random.isChecked(),
-                max_downloads=int(self.max_downloads.value()) or None,
-                match_filter=self.playlist_match.text().strip(),
-                break_on_existing=self.playlist_break.isChecked(),
-                ignore_errors=self.playlist_ignore_errors.isChecked(),
-                download_archive=self.download_archive.text().strip(),
+                selected_items=(
+                    tuple(sorted(self._playlist_checked))
+                    if self._playlist_entries else ()
+                ),
             ),
             extra_args=raw_tokens,
             raw_cli=self.raw_cli_check.isChecked(),
@@ -2018,6 +2515,28 @@ class NewDownloadPage(QWidget):
             video_codec=normalize_video_codec(self.video_codec_combo.currentData()),
             audio_codec=normalize_audio_codec(self.audio_codec_combo.currentData()),
         )
+        if not options.raw_cli:
+            self._validate_structured_options_for_preview(options)
+        return options
+
+    def _validate_structured_options_for_preview(self, options: DownloadOptions) -> None:
+        meta = self._metadata
+        if self._playlist_entries:
+            if not self._playlist_checked:
+                raise ValidationError("Select at least one playlist item to download.")
+            unavailable = self._playlist_unavailable_map()
+            validate_playlist_options(
+                options.playlist,
+                total_items=self._playlist_total(),
+                unavailable=unavailable,
+            )
+        elif options.playlist.items.strip() or options.playlist.selected_items:
+            validate_playlist_options(options.playlist)
+        validate_subtitle_options(options.subtitles)
+        if meta is not None and not (meta.is_playlist or meta.entries):
+            validate_subtitle_selection_against_tracks(
+                options.subtitles, meta.subtitle_tracks, meta.subtitle_formats
+            )
 
     # ------------------------------------------------------------------- preview
     def _schedule_preview(self, *_args) -> None:
@@ -2081,6 +2600,10 @@ class NewDownloadPage(QWidget):
         embedding = any(box.isChecked() for box in (self.embed_thumbnail_check, self.embed_metadata_check, self.embed_subs_check))
         if embedding and not self._app.ffmpeg.info.available and not options.raw_cli:
             return "Embedding requires FFmpeg. Install it or disable embedding."
+        if options.subtitles.convert_format.strip() and not self._app.ffmpeg.info.available and not options.raw_cli:
+            return "Subtitle conversion requires FFmpeg. Install it or choose Keep original."
+        if options.subtitles.skip_download and options.subtitles.embed:
+            return "Subtitle-only mode skips the video, so subtitles cannot be embedded. Disable embedding or include the video."
         if not (self._app.ytdlp.info.available or options.raw_cli or self._app.ytdlp.is_probing):
             return "Configure yt-dlp in Settings → Dependencies before adding downloads."
         for token in options.extra_args:
@@ -2164,19 +2687,31 @@ class NewDownloadPage(QWidget):
             self.audio_only_check, self.embed_thumbnail_check, self.embed_metadata_check,
             self.write_thumbnail_check, self.write_description_check, self.write_info_json_check,
             self.write_subs_check, self.write_auto_subs_check, self.all_subs_check, self.embed_subs_check,
-            self.playlist_reverse, self.playlist_random, self.playlist_break, self.playlist_ignore_errors,
+            self.subs_only_check,
             self.raw_cli_check,
         ):
             check.setChecked(False)
+        self.subtitle_mode.setCurrentIndex(0)
+        self._syncing_sub_langs = True
+        self.sub_langs.blockSignals(True)
         self.sub_langs.setText("en")
-        self.sub_format.setCurrentIndex(0)
+        self.sub_langs.blockSignals(False)
+        self._syncing_sub_langs = False
+        self._syncing_sub_list = True
+        self.subtitle_languages_list.blockSignals(True)
+        self.subtitle_languages_list.clear()
+        self.subtitle_languages_list.blockSignals(False)
+        self._syncing_sub_list = False
+        self._set_subtitle_format_choices(())
         self.sub_convert.setCurrentIndex(0)
-        self.playlist_items.clear()
-        self.playlist_start.setValue(0)
-        self.playlist_end.setValue(0)
-        self.max_downloads.setValue(0)
-        self.playlist_match.clear()
-        self.download_archive.clear()
+        self.playlist_search.clear()
+        self.playlist_sort_combo.setCurrentIndex(0)
+        self._playlist_entries = []
+        self._playlist_checked = set()
+        self._playlist_user_cleared = False
+        self._update_playlist_selection_ui()
+        self._update_subtitle_controls_state()
+        self._update_subtitle_status()
         self.extra_args.clear()
         self._select_quality_key("best", user=False, update=False)
         self._apply_enabled_state()

@@ -60,6 +60,25 @@ class SubtitleOptions:
     embed: bool = False
     sub_format: str = ""
     convert_format: str = ""
+    # ``mode`` is "manual", "auto", or "both" for newly saved records; empty
+    # keeps legacy flag-derived semantics for old records.
+    mode: str = ""
+    # When true the media stream is skipped and only subtitles are written.
+    skip_download: bool = False
+
+    @property
+    def subs_only(self) -> bool:
+        return self.skip_download
+
+    def effective_mode(self) -> str:
+        mode = (self.mode or "").strip().lower()
+        if mode in {"manual", "auto", "both"}:
+            return mode
+        if self.write_subs and self.write_auto_subs:
+            return "both"
+        if self.write_auto_subs:
+            return "auto"
+        return "manual"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -67,14 +86,26 @@ class SubtitleOptions:
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> SubtitleOptions:
         data = data or {}
+        write_subs = bool(data.get("write_subs", False))
+        write_auto_subs = bool(data.get("write_auto_subs", False))
+        mode = str(data.get("mode", "") or "")
+        if not mode:
+            if write_subs and write_auto_subs:
+                mode = "both"
+            elif write_auto_subs:
+                mode = "auto"
+            elif write_subs:
+                mode = "manual"
         return cls(
-            write_subs=bool(data.get("write_subs", False)),
-            write_auto_subs=bool(data.get("write_auto_subs", False)),
+            write_subs=write_subs,
+            write_auto_subs=write_auto_subs,
             languages=str(data.get("languages", "en")),
             all_languages=bool(data.get("all_languages", False)),
             embed=bool(data.get("embed", False)),
             sub_format=str(data.get("sub_format", "")),
             convert_format=str(data.get("convert_format", "")),
+            mode=mode,
+            skip_download=bool(data.get("skip_download", data.get("subs_only", False))),
         )
 
 
@@ -90,9 +121,15 @@ class PlaylistOptions:
     break_on_existing: bool = False
     ignore_errors: bool = False
     download_archive: str = ""
+    # Structured selection mirrored from the UI checkbox table. ``items`` is
+    # still the canonical yt-dlp selector; this keeps programmatic API users
+    # able to pass explicit indices without formatting strings.
+    selected_items: tuple[int, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        data["selected_items"] = list(self.selected_items)
+        return data
 
     @classmethod
     def from_dict(cls, data: dict[str, Any] | None) -> PlaylistOptions:
@@ -103,6 +140,19 @@ class PlaylistOptions:
             if value in (None, ""):
                 return None
             return int(value)
+
+        raw_selected = data.get("selected_items", ())
+        selected: list[int] = []
+        if isinstance(raw_selected, str):
+            raw_selected = [part for part in raw_selected.split(",") if part.strip()]
+        if isinstance(raw_selected, (list, tuple)):
+            for item in raw_selected:
+                try:
+                    value = int(item)
+                except (TypeError, ValueError):
+                    continue
+                if value > 0 and value not in selected:
+                    selected.append(value)
 
         return cls(
             items=str(data.get("items", "")),
@@ -115,6 +165,7 @@ class PlaylistOptions:
             break_on_existing=bool(data.get("break_on_existing", False)),
             ignore_errors=bool(data.get("ignore_errors", False)),
             download_archive=str(data.get("download_archive", "")),
+            selected_items=tuple(selected),
         )
 
 
@@ -214,6 +265,94 @@ class DownloadProgress:
 
 
 @dataclass(frozen=True)
+class DownloadItem:
+    """Per-item status for a playlist download."""
+
+    index: int
+    title: str
+    url: str
+    video_id: str = ""
+    thumbnail_url: str = ""
+    uploader: str = ""
+    duration: float | None = None
+    availability: str = ""
+    estimated_size: int | None = None
+    unavailable_reason: str = ""
+    status: DownloadStatus = DownloadStatus.PENDING
+    progress: float = 0.0
+    downloaded_bytes: int = 0
+    total_bytes: int | None = None
+    error: str | None = None
+    error_code: str | None = None
+    output_paths: tuple[str, ...] = ()
+
+    @property
+    def primary_output(self) -> str:
+        return self.output_paths[0] if self.output_paths else ""
+
+    @property
+    def display_title(self) -> str:
+        return self.title or self.url or f"Item {self.index}"
+
+    @property
+    def is_unavailable(self) -> bool:
+        return bool(self.unavailable_reason)
+
+    def to_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        data["status"] = self.status.value
+        data["output_paths"] = list(self.output_paths)
+        return data
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any] | None) -> DownloadItem:
+        data = data or {}
+        try:
+            status = DownloadStatus(str(data.get("status", DownloadStatus.PENDING.value)))
+        except ValueError:
+            status = DownloadStatus.PENDING
+        duration = data.get("duration")
+        try:
+            duration_value = float(duration) if duration not in (None, "") else None
+        except (TypeError, ValueError):
+            duration_value = None
+        size = data.get("estimated_size")
+        try:
+            size_value = int(size) if size not in (None, "") else None
+        except (TypeError, ValueError):
+            size_value = None
+        paths_raw = data.get("output_paths") or ()
+        if isinstance(paths_raw, str):
+            paths_raw = (paths_raw,)
+        return cls(
+            index=int(data.get("index", 0) or 0),
+            title=str(data.get("title", "") or ""),
+            url=str(data.get("url", "") or ""),
+            video_id=str(data.get("video_id", "") or ""),
+            thumbnail_url=str(data.get("thumbnail_url", "") or ""),
+            uploader=str(data.get("uploader", "") or ""),
+            duration=duration_value,
+            availability=str(data.get("availability", "") or ""),
+            estimated_size=size_value,
+            unavailable_reason=str(data.get("unavailable_reason", "") or ""),
+            status=status,
+            progress=float(data.get("progress", 0.0) or 0.0),
+            downloaded_bytes=int(data.get("downloaded_bytes", 0) or 0),
+            total_bytes=(
+                int(data["total_bytes"])
+                if data.get("total_bytes") not in (None, "")
+                else None
+            ),
+            error=(str(data["error"]) if data.get("error") else None),
+            error_code=(str(data["error_code"]) if data.get("error_code") else None),
+            output_paths=tuple(str(p) for p in paths_raw if p),
+        )
+
+    def with_changes(self, **changes: Any) -> DownloadItem:
+        return replace(self, **changes)
+
+
+@dataclass(frozen=True)
 class DownloadTask:
     """A download record. Treat instances as immutable snapshots."""
 
@@ -244,6 +383,7 @@ class DownloadTask:
     duration: float | None = None
     file_type: str = ""
     media_kind: str = "video"     # "video" | "audio"
+    items: tuple[DownloadItem, ...] = ()
 
     @property
     def display_title(self) -> str:
@@ -255,7 +395,7 @@ class DownloadTask:
 
     @property
     def is_playlist(self) -> bool:
-        return bool(self.total_items and self.total_items > 1)
+        return bool((self.total_items and self.total_items > 1) or len(self.items) > 1)
 
     @property
     def effective_file_type(self) -> str:

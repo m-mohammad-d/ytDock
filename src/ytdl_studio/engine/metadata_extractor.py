@@ -17,6 +17,11 @@ from typing import Any
 from PySide6.QtCore import QObject, QTimer, Signal
 
 from ytdl_studio.core.exceptions import YtdlStudioError
+from ytdl_studio.downloads.subtitles import (
+    SubtitleTrack,
+    parse_subtitle_tracks,
+    subtitle_formats_from_raw,
+)
 from ytdl_studio.engine.argument_builder import BuildContext, build_metadata_args
 from ytdl_studio.engine.error_classifier import (
     ErrorInfo,
@@ -199,6 +204,31 @@ class MetadataEntry:
     duration: float | None
     uploader: str
     thumbnail_url: str
+    channel: str = ""
+    availability: str = ""
+    is_unavailable: bool = False
+    unavailable_reason: str = ""
+    estimated_size: int | None = None
+    subtitle_tracks: tuple[SubtitleTrack, ...] = ()
+    subtitle_formats: tuple[str, ...] = ()
+
+    @property
+    def video_id(self) -> str:
+        return self.media_id
+
+    @property
+    def uploader_label(self) -> str:
+        return self.uploader or self.channel or "—"
+
+    @property
+    def availability_label(self) -> str:
+        if self.is_unavailable:
+            return self.unavailable_reason or "Unavailable"
+        return (self.availability or "available").replace("_", " ").title()
+
+    @property
+    def display_title(self) -> str:
+        return self.title or self.media_id or f"Item {self.index}"
 
 
 @dataclass(frozen=True)
@@ -227,7 +257,32 @@ class MediaMetadata:
     age_limit: int | None
     availability: str
     webpage_domain: str
+    subtitle_tracks: tuple[SubtitleTrack, ...] = ()
+    subtitle_formats: tuple[str, ...] = ()
+    playlist_count_reported: int | None = None
+    playlist_mismatch: bool = False
+    metadata_issues: tuple[str, ...] = ()
     raw: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)
+
+    @property
+    def video_id(self) -> str:
+        return self.media_id
+
+    @property
+    def entry_by_index(self) -> dict[int, MetadataEntry]:
+        return {entry.index: entry for entry in self.entries}
+
+    @property
+    def has_manual_subtitles(self) -> bool:
+        return any(track.is_manual for track in self.subtitle_tracks)
+
+    @property
+    def has_automatic_captions(self) -> bool:
+        return any(track.is_automatic for track in self.subtitle_tracks)
+
+    @property
+    def metadata_incomplete(self) -> bool:
+        return bool(self.metadata_issues or self.playlist_mismatch)
 
     @property
     def platform_label(self) -> str:
@@ -272,22 +327,105 @@ class MediaMetadata:
         raw_entries = data.get("entries")
         entries: list[MetadataEntry] = []
         is_playlist = data.get("_type") in {"playlist", "multi_video"}
+        issues: list[str] = []
+        malformed_entries = 0
+        parent_webpage = _safe_str(
+            data.get("webpage_url") or data.get("original_url") or request_url
+        ).strip()
         if isinstance(raw_entries, list):
             if raw_entries and data.get("_type") not in {"video", "url"}:
                 is_playlist = True
             for position, entry in enumerate(raw_entries, start=1):
                 if not isinstance(entry, dict):
+                    malformed_entries += 1
                     continue
-                entry_url = _safe_str(entry.get("webpage_url") or entry.get("url") or entry.get("original_url"))
+                entry_webpage = _safe_str(
+                    entry.get("webpage_url") or entry.get("original_url")
+                ).strip()
+                if entry_webpage and entry_webpage == parent_webpage:
+                    entry_webpage = ""
+                raw_entry_url = _safe_str(entry.get("url")).strip()
+                media_id = _safe_str(entry.get("id")).strip()
+                if raw_entry_url.startswith(("http://", "https://")):
+                    entry_url = raw_entry_url
+                elif raw_entry_url and not raw_entry_url.startswith(("http://", "https://")):
+                    # Flat YouTube entries may expose a bare video ID or a
+                    # relative URL. Prefer a direct watch URL when we know it.
+                    extractor_hint = _safe_str(entry.get("ie_key") or entry.get("extractor_key") or entry.get("extractor")).lower()
+                    if media_id and "youtube" in extractor_hint:
+                        entry_url = f"https://www.youtube.com/watch?v={media_id}"
+                    else:
+                        entry_url = entry_webpage or raw_entry_url
+                else:
+                    entry_url = entry_webpage or raw_entry_url
+                raw_title = entry.get("title")
+                title = _safe_str(raw_title, "[Untitled]")
+                if not str(raw_title or "").strip():
+                    title = "[Untitled]"
+                availability = _safe_str(entry.get("availability")).strip().lower()
+                lowered_title = title.strip().lower()
+                unavailable_title = lowered_title in {
+                    "[deleted video]", "[private video]", "[unavailable video]",
+                    "deleted video", "private video", "unavailable video",
+                }
+                unavailable_availability = availability in {
+                    "private", "unavailable", "premium_only", "subscriber_only",
+                    "needs_auth", "needs_auth_subscription",
+                }
+                missing_identity = not media_id and not entry_url
+                is_unavailable = bool(
+                    entry.get("is_unavailable")
+                    or unavailable_title
+                    or unavailable_availability
+                    or missing_identity
+                )
+                reason = ""
+                if unavailable_title:
+                    reason = title.strip("[]")
+                elif unavailable_availability:
+                    reason = availability.replace("_", " ").title()
+                elif missing_identity:
+                    reason = "Missing video ID and URL"
+                thumbnail = _safe_str(entry.get("thumbnail")).strip()
+                if not thumbnail:
+                    thumbnails = entry.get("thumbnails")
+                    if isinstance(thumbnails, list):
+                        for thumb in reversed(thumbnails):
+                            if isinstance(thumb, dict) and thumb.get("url"):
+                                thumbnail = _safe_str(thumb.get("url")).strip()
+                                break
+                size = _safe_int(entry.get("filesize"))
+                if size is None:
+                    size = _safe_int(entry.get("filesize_approx"))
+                if size is not None and size <= 0:
+                    size = None
+                raw_index = _safe_int(entry.get("playlist_index"))
+                index = raw_index if raw_index is not None and raw_index > 0 else position
+                uploader = _safe_str(
+                    entry.get("uploader") or entry.get("channel") or entry.get("creator")
+                ).strip()
+                entry_tracks = parse_subtitle_tracks(
+                    entry.get("subtitles"), entry.get("automatic_captions")
+                )
+                entry_formats = subtitle_formats_from_raw(
+                    entry.get("subtitles"), entry.get("automatic_captions")
+                )
                 entries.append(
                     MetadataEntry(
-                        index=_safe_int(entry.get("playlist_index")) or position,
-                        media_id=_safe_str(entry.get("id")),
-                        title=_safe_str(entry.get("title"), "[Untitled]"),
+                        index=index,
+                        media_id=media_id,
+                        title=title,
                         url=entry_url,
                         duration=_safe_float(entry.get("duration")),
-                        uploader=_safe_str(entry.get("uploader") or entry.get("channel")),
-                        thumbnail_url=_safe_str(entry.get("thumbnail")),
+                        uploader=uploader,
+                        thumbnail_url=thumbnail,
+                        channel=_safe_str(entry.get("channel")).strip(),
+                        availability=availability,
+                        is_unavailable=is_unavailable,
+                        unavailable_reason=reason,
+                        estimated_size=size,
+                        subtitle_tracks=entry_tracks,
+                        subtitle_formats=entry_formats,
                     )
                 )
         formats_raw = data.get("formats")
@@ -306,6 +444,14 @@ class MediaMetadata:
 
         subtitles = data.get("subtitles")
         automatic = data.get("automatic_captions")
+        subtitle_tracks = parse_subtitle_tracks(subtitles, automatic)
+        subtitle_formats = subtitle_formats_from_raw(subtitles, automatic)
+        subtitle_languages = tuple(
+            track.language for track in subtitle_tracks if track.is_manual
+        )
+        automatic_languages = tuple(
+            track.language for track in subtitle_tracks if track.is_automatic
+        )
         extractor = _safe_str(data.get("extractor"))
         extractor_key = _safe_str(data.get("extractor_key") or data.get("ie_key") or extractor)
         uploader = _safe_str(data.get("uploader") or data.get("channel") or data.get("creator"))
@@ -314,9 +460,25 @@ class MediaMetadata:
         if not title and entries:
             title = f"Playlist ({len(entries)} items)"
         webpage_url = _safe_str(data.get("webpage_url") or data.get("original_url") or request_url)
-        count = _safe_int(data.get("playlist_count"))
+        reported_count = _safe_int(data.get("playlist_count"))
+        count = reported_count
         if is_playlist and count is None:
             count = len(entries) or None
+        playlist_mismatch = False
+        if is_playlist and reported_count is not None and isinstance(raw_entries, list):
+            if reported_count != len(raw_entries):
+                playlist_mismatch = True
+                issues.append(
+                    "yt-dlp reported "
+                    f"{reported_count} playlist item{'s' if reported_count != 1 else ''} "
+                    f"but returned {len(raw_entries)}. The playlist may be changing, "
+                    "private, or only partially available."
+                )
+        if malformed_entries:
+            issues.append(
+                f"{malformed_entries} playlist entr{'y was' if malformed_entries == 1 else 'ies were'} "
+                "not readable metadata."
+            )
 
         return cls(
             request_url=request_url,
@@ -336,13 +498,18 @@ class MediaMetadata:
             is_playlist=is_playlist,
             playlist_count=count,
             formats=formats,
-            subtitle_languages=tuple(str(k) for k in subtitles) if isinstance(subtitles, dict) else (),
-            automatic_caption_languages=tuple(str(k) for k in automatic) if isinstance(automatic, dict) else (),
+            subtitle_languages=subtitle_languages,
+            automatic_caption_languages=automatic_languages,
             entries=tuple(entries),
             live_status=_safe_str(data.get("live_status")),
             age_limit=_safe_int(data.get("age_limit")),
             availability=_safe_str(data.get("availability")),
             webpage_domain=_safe_str(data.get("webpage_url_domain")),
+            subtitle_tracks=subtitle_tracks,
+            subtitle_formats=subtitle_formats,
+            playlist_count_reported=reported_count,
+            playlist_mismatch=playlist_mismatch,
+            metadata_issues=tuple(issues),
             raw=dict(data),
         )
 
