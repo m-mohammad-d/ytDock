@@ -99,7 +99,7 @@ _RULES: tuple[tuple[tuple[str, ...], str, str, str, str, bool], ...] = (
         ("http error 429", "too many requests", "rate limit", "rate-limit"),
         "rate_limited", "Rate limited",
         "The site is temporarily refusing requests from this connection.",
-        "Wait a few minutes, lower concurrent downloads, or use cookies/proxy. YTDL Studio can retry automatically.", True,
+        "Wait a few minutes, lower concurrent downloads, or use cookies/proxy. YTDock can retry automatically.", True,
     ),
     (
         ("http error 410", "expired url", "url has expired", "link has expired", "media url has expired",
@@ -145,7 +145,7 @@ _RULES: tuple[tuple[tuple[str, ...], str, str, str, str, bool], ...] = (
     (
         ("permission denied", "access is denied", "errno 13", "operation not permitted"),
         "permission", "Permission denied",
-        "YTDL Studio cannot write to the selected location or execute a required file.",
+        "YTDock cannot write to the selected location or execute a required file.",
         "Choose a writable output folder, close files that are in use, or check permissions.", False,
     ),
     (
@@ -168,7 +168,7 @@ _RULES: tuple[tuple[tuple[str, ...], str, str, str, str, bool], ...] = (
          "urlopen error", "ssl", "proxyerror", "unable to connect", "remote end closed connection",
          "read operation timed out"),
         "network", "Network error",
-        "YTDL Studio could not reach the remote server.",
+        "YTDock could not reach the remote server.",
         "Check your internet connection, proxy settings, and firewall. Automatic retry is attempted for transient failures.", True,
     ),
     (

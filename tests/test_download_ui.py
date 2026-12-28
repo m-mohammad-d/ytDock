@@ -21,7 +21,7 @@ class DesktopTest(unittest.TestCase):
             patch.dict(
                 os.environ,
                 HOME=root,
-                YTDL_STUDIO_DATA_DIR=root,
+                YTDOCK_DATA_DIR=root,
                 QT_QPA_PLATFORM="offscreen",
             ),
         ):

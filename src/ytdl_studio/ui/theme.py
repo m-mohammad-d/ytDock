@@ -755,7 +755,7 @@ class ThemeManager(QObject):
         self._app = app
         self._mode = mode if mode in {"dark", "light", "system"} else "dark"
         self._active = "dark"
-        self._cache_dir = cache_dir or Path.home() / ".cache" / "ytdl-studio" / "ui"
+        self._cache_dir = cache_dir or Path.home() / ".cache" / "ytdock" / "ui"
         self.ui_family = pick_font_family(_UI_FONT_CANDIDATES, app.font().family())
         self.mono_family = pick_font_family(_MONO_FONT_CANDIDATES, "monospace")
         self._asset_dir = self._cache_dir / "theme-assets"

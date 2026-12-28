@@ -17,9 +17,9 @@ from PySide6.QtWidgets import QApplication, QMessageBox
 from ytdl_studio.core.application import ApplicationContext
 from ytdl_studio.core.config import (
     APP_DESCRIPTION,
+    APP_ID,
     APP_NAME,
     APP_ORG,
-    APP_SLUG,
     APP_VERSION,
     DATA_DIR_ENV,
     resource_path,
@@ -37,10 +37,10 @@ class LaunchOptions:
 
 
 def parse_launch_args(args: list[str]) -> LaunchOptions:
-    """Parse YTDL Studio flags while leaving Qt arguments (``-platform`` …) intact."""
+    """Parse YTDock flags while leaving Qt arguments (``-platform`` …) intact."""
 
     parser = argparse.ArgumentParser(
-        prog=APP_SLUG,
+        prog=APP_NAME,
         description=f"{APP_NAME} — {APP_DESCRIPTION}.",
         add_help=True,
     )
@@ -51,7 +51,7 @@ def parse_launch_args(args: list[str]) -> LaunchOptions:
     )
     parser.add_argument(
         "--data-dir", default="", metavar="PATH",
-        help="Use PATH for the database, logs, and settings (sets YTDL_STUDIO_DATA_DIR).",
+        help=f"Use PATH for the database, logs, and settings (sets {DATA_DIR_ENV}).",
     )
     known, unknown = parser.parse_known_args(args)
     return LaunchOptions(
@@ -68,14 +68,86 @@ def _apply_data_dir(data_dir: str) -> None:
         os.environ[DATA_DIR_ENV] = resolved
 
 
+def _restore_windows_standard_streams() -> None:
+    """Reconnect CLI output when running as a windowed Windows executable.
+
+    PyInstaller's windowed bootloader starts with ``sys.stdout`` and
+    ``sys.stderr`` set to ``None``. Reuse inherited pipe/file handles (for
+    example redirected CI output), attach to the parent console when present,
+    and otherwise redirect to the null device so printing never fails.
+    """
+
+    if sys.platform != "win32" or (
+        sys.stdout is not None and sys.stderr is not None
+    ):
+        return
+
+    import ctypes
+    import msvcrt
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.GetStdHandle.argtypes = [wintypes.DWORD]
+    kernel32.GetStdHandle.restype = wintypes.HANDLE
+    kernel32.GetFileType.argtypes = [wintypes.HANDLE]
+    kernel32.GetFileType.restype = wintypes.DWORD
+    kernel32.AttachConsole.argtypes = [wintypes.DWORD]
+    kernel32.AttachConsole.restype = wintypes.BOOL
+
+    invalid_handle = ctypes.c_void_p(-1).value
+    file_type_disk = 1
+    file_type_pipe = 3
+    attach_parent_process = 0xFFFFFFFF
+    attached = False
+    devnull = None
+
+    def stream_from_handle(handle: int | None):
+        if handle in (None, 0, invalid_handle):
+            return None
+        if kernel32.GetFileType(handle) not in (file_type_disk, file_type_pipe):
+            return None
+        try:
+            flags = os.O_WRONLY | getattr(os, "O_TEXT", 0)
+            descriptor = msvcrt.open_osfhandle(handle, flags)
+        except OSError:
+            return None
+        return os.fdopen(
+            descriptor, "w", encoding="utf-8", errors="replace", buffering=1
+        )
+
+    for stream_name, standard_handle in (("stdout", -11), ("stderr", -12)):
+        if getattr(sys, stream_name) is not None:
+            continue
+        handle = kernel32.GetStdHandle(standard_handle & 0xFFFFFFFF)
+        stream = stream_from_handle(handle)
+        if stream is None and not attached:
+            attached = bool(kernel32.AttachConsole(attach_parent_process))
+        if stream is None and attached:
+            try:
+                stream = open(
+                    "CONOUT$", "w", encoding="utf-8", errors="replace", buffering=1
+                )
+            except OSError:
+                stream = None
+        if stream is None:
+            if devnull is None:
+                try:
+                    devnull = open(os.devnull, "w", encoding="utf-8")
+                except OSError:
+                    devnull = False
+            stream = devnull or None
+        if stream is not None:
+            setattr(sys, stream_name, stream)
+
+
 def _configure_qt_app(qt_app: QApplication, name: str = APP_NAME) -> None:
     qt_app.setApplicationName(name)
     qt_app.setApplicationDisplayName(APP_NAME)
     qt_app.setOrganizationName(APP_ORG)
-    qt_app.setOrganizationDomain("ytdl-studio.local")
+    qt_app.setOrganizationDomain(APP_ID)
     qt_app.setApplicationVersion(APP_VERSION)
     try:
-        qt_app.setDesktopFileName(APP_SLUG)
+        qt_app.setDesktopFileName(APP_ID)
     except (AttributeError, RuntimeError):
         logger.debug("Desktop file name unavailable")
     icon_path = resource_path("icon.png")
@@ -132,9 +204,7 @@ def _install_exception_hook(window) -> None:
 def run_gui(argv: list[str] | None = None, *, console_logging: bool = False) -> int:
     """Launch the desktop application and return the process exit code."""
 
-    from ytdl_studio.ui.main_window import MainWindow
-    from ytdl_studio.ui.theme import ThemeManager
-
+    _restore_windows_standard_streams()
     raw_argv = list(sys.argv if argv is None else argv)
     options = parse_launch_args(raw_argv[1:])
     if options.version:
@@ -144,7 +214,10 @@ def run_gui(argv: list[str] | None = None, *, console_logging: bool = False) -> 
     if options.diagnostics:
         return _run_diagnostics()
 
-    qt_app = QApplication([raw_argv[0] if raw_argv else APP_SLUG, *options.qt_args])
+    from ytdl_studio.ui.main_window import MainWindow
+    from ytdl_studio.ui.theme import ThemeManager
+
+    qt_app = QApplication([raw_argv[0] if raw_argv else APP_NAME, *options.qt_args])
     qt_app.setQuitOnLastWindowClosed(True)
     _configure_qt_app(qt_app)
 

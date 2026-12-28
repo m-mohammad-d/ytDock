@@ -74,7 +74,7 @@ class ExportService:
         task_list = list(tasks)
         if chosen == "json":
             payload = {
-                "application": "YTDL Studio",
+                "application": "YTDock",
                 "schema": 1,
                 "exported_count": len(task_list),
                 "downloads": [_task_to_export_dict(task) for task in task_list],
@@ -117,7 +117,7 @@ class ExportService:
 
 def _atomic_write_text(target: Path, content: str, *, encoding: str = "utf-8") -> None:
     target.parent.mkdir(parents=True, exist_ok=True)
-    fd, temp_name = tempfile.mkstemp(prefix=".ytdl-studio-export-", dir=str(target.parent))
+    fd, temp_name = tempfile.mkstemp(prefix=".ytdock-export-", dir=str(target.parent))
     try:
         with os.fdopen(fd, "w", encoding=encoding, newline="") as handle:
             handle.write(content)
@@ -137,7 +137,7 @@ def _write_csv(target: Path, tasks: list[DownloadTask]) -> None:
         "output_paths", "error", "format_selector", "audio_only", "audio_format",
     ]
     target.parent.mkdir(parents=True, exist_ok=True)
-    fd, temp_name = tempfile.mkstemp(prefix=".ytdl-studio-export-", dir=str(target.parent))
+    fd, temp_name = tempfile.mkstemp(prefix=".ytdock-export-", dir=str(target.parent))
     try:
         with os.fdopen(fd, "w", encoding="utf-8-sig", newline="") as handle:
             writer = csv.DictWriter(handle, fieldnames=fieldnames, extrasaction="ignore")

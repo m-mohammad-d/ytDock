@@ -593,7 +593,7 @@ class HistoryPage(QWidget):
         if not tasks:
             return
         default_dir = Path(self._app.settings.get_str("download.directory")).expanduser()
-        suggested = default_dir / f"ytdl-studio-history.{fmt}"
+        suggested = default_dir / f"ytdock-history.{fmt}"
         selected_filter = "JSON files (*.json)" if fmt == "json" else "CSV files (*.csv)"
         path, chosen_filter = QFileDialog.getSaveFileName(
             self, f"Export history as {fmt.upper()}", str(suggested),

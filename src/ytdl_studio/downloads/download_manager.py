@@ -35,17 +35,16 @@ from ytdl_studio.downloads.models import (
     HistoryFilter,
     PlaylistOptions,
     QueueSummary,
-    SubtitleOptions,
 )
 from ytdl_studio.downloads.playlist_selection import validate_playlist_options
+from ytdl_studio.downloads.queue_manager import QueueManager
+from ytdl_studio.downloads.scheduler import RetryPolicy
 from ytdl_studio.downloads.subtitles import (
     resolve_tracks_for_options,
     subtitle_request_active,
     validate_subtitle_options,
     validate_subtitle_selection_against_tracks,
 )
-from ytdl_studio.downloads.queue_manager import QueueManager
-from ytdl_studio.downloads.scheduler import RetryPolicy
 from ytdl_studio.engine.argument_builder import (
     BuildContext,
     BuiltCommand,

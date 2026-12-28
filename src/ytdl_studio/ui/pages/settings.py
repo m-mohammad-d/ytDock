@@ -440,7 +440,7 @@ class SettingsPage(QWidget):
         cl.addLayout(actions)
         layout.addWidget(ctx)
 
-        maint, ml = self._make_card("Maintenance", "These actions only touch data owned by YTDL Studio.")
+        maint, ml = self._make_card("Maintenance", "These actions only touch data owned by YTDock.")
         self.cache_label = label("", "muted", wrap=True)
         ml.addWidget(self.cache_label)
         row = QHBoxLayout()
@@ -483,13 +483,13 @@ class SettingsPage(QWidget):
         al.addLayout(brand)
         al.addWidget(hline())
         al.addWidget(label(
-            "YTDL Studio is a native desktop front-end for yt-dlp. It builds real yt-dlp commands, runs every download as an isolated process, "
+            f"{APP_NAME} is a native desktop front-end for yt-dlp. It builds real yt-dlp commands, runs every download as an isolated process, "
             "shows machine-readable progress, keeps a persistent queue and history, and exposes the full yt-dlp option set through structured editors and the CLI Console.",
             "muted", wrap=True,
         ))
         al.addWidget(label(
-            "yt-dlp is a separate open-source project and is not bundled with this installer by default; YTDL Studio detects a bundled copy when present and otherwise uses the yt-dlp executable you install or select. "
-            "FFmpeg is optional and used only for merging, conversion, embedding, and SponsorBlock features. Neither project is affiliated with YTDL Studio.",
+            f"yt-dlp is a separate open-source project and is not bundled with this installer by default; {APP_NAME} detects a bundled copy when present and otherwise uses the yt-dlp executable you install or select. "
+            f"FFmpeg is optional and used only for merging, conversion, embedding, and SponsorBlock features. Neither project is affiliated with {APP_NAME}.",
             "faint", wrap=True,
         ))
         layout.addWidget(about)
@@ -656,7 +656,7 @@ class SettingsPage(QWidget):
             path.mkdir(parents=True, exist_ok=True)
             if not path.is_dir():
                 raise OSError("not a folder")
-            probe = path / ".ytdl-studio-write-test"
+            probe = path / ".ytdock-write-test"
             probe.write_bytes(b"")
             probe.unlink()
         except OSError as exc:

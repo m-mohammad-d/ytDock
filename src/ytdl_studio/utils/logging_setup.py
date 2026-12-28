@@ -39,7 +39,7 @@ def configure_logging(log_dir: Path, *, level: str = "INFO", console: bool = Fal
 
     global _CONFIGURED_PATH
     log_dir.mkdir(parents=True, exist_ok=True)
-    log_path = log_dir / "ytdl-studio.log"
+    log_path = log_dir / "ytdock.log"
     root = logging.getLogger("ytdl_studio")
     numeric_level = getattr(logging, level.upper(), logging.INFO)
     root.setLevel(numeric_level)
@@ -82,7 +82,7 @@ def set_log_level(level: str) -> None:
 def tail_log_lines(log_dir: Path, *, max_lines: int = 400) -> list[str]:
     """Read the most recent lines from the active log for the Diagnostics UI."""
 
-    path = log_dir / "ytdl-studio.log"
+    path = log_dir / "ytdock.log"
     if not path.exists():
         return []
     try:

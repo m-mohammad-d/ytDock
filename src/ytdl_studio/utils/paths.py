@@ -7,36 +7,47 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
-from ytdl_studio.core.config import APP_SLUG, DATA_DIR_ENV
+from ytdl_studio.core.config import (
+    APP_SLUG,
+    CACHE_DIR_ENV,
+    DATA_DIR_ENV,
+    DOWNLOAD_DIR_ENV,
+    LEGACY_CACHE_DIR_ENV,
+    LEGACY_DATA_DIR_ENV,
+    LEGACY_DOWNLOAD_DIR_ENV,
+)
 
 
-def _env_path(name: str) -> Path | None:
-    value = os.environ.get(name, "").strip()
-    return Path(value).expanduser() if value else None
+def _env_path(*names: str) -> Path | None:
+    for name in names:
+        value = os.environ.get(name, "").strip()
+        if value:
+            return Path(value).expanduser()
+    return None
 
 
 def default_data_dir() -> Path:
-    override = _env_path(DATA_DIR_ENV)
+    override = _env_path(DATA_DIR_ENV, LEGACY_DATA_DIR_ENV)
     if override:
         return override
     if sys.platform == "win32":
         base = _env_path("APPDATA") or (Path.home() / "AppData" / "Roaming")
-        return base / "YTDLStudio"
+        return base / "YTDock"
     if sys.platform == "darwin":
-        return Path.home() / "Library" / "Application Support" / "YTDL Studio"
+        return Path.home() / "Library" / "Application Support" / "YTDock"
     base = _env_path("XDG_DATA_HOME") or (Path.home() / ".local" / "share")
     return base / APP_SLUG
 
 
 def default_cache_dir() -> Path:
-    override = _env_path("YTDL_STUDIO_CACHE_DIR")
+    override = _env_path(CACHE_DIR_ENV, LEGACY_CACHE_DIR_ENV)
     if override:
         return override
     if sys.platform == "win32":
         base = _env_path("LOCALAPPDATA") or (Path.home() / "AppData" / "Local")
-        return base / "YTDLStudio" / "cache"
+        return base / "YTDock" / "cache"
     if sys.platform == "darwin":
-        return Path.home() / "Library" / "Caches" / "YTDL Studio"
+        return Path.home() / "Library" / "Caches" / "YTDock"
     base = _env_path("XDG_CACHE_HOME") or (Path.home() / ".cache")
     return base / APP_SLUG
 
@@ -44,14 +55,14 @@ def default_cache_dir() -> Path:
 def default_download_dir() -> Path:
     """Best-effort XDG-aware downloads directory (without requiring Qt)."""
 
-    override = _env_path("YTDL_STUDIO_DOWNLOAD_DIR")
+    override = _env_path(DOWNLOAD_DIR_ENV, LEGACY_DOWNLOAD_DIR_ENV)
     if override:
         return override
     if sys.platform == "win32":
         userprofile = _env_path("USERPROFILE") or Path.home()
-        return userprofile / "Downloads" / "YTDL Studio"
+        return userprofile / "Downloads" / "YTDock"
     if sys.platform == "darwin":
-        return Path.home() / "Downloads" / "YTDL Studio"
+        return Path.home() / "Downloads" / "YTDock"
     # Honour XDG user dirs if configured.
     config_home = _env_path("XDG_CONFIG_HOME") or (Path.home() / ".config")
     user_dirs = config_home / "user-dirs.dirs"
@@ -60,10 +71,10 @@ def default_download_dir() -> Path:
             if line.startswith("XDG_DOWNLOAD_DIR="):
                 raw = line.split("=", 1)[1].strip().strip('"')
                 raw = raw.replace("$HOME", str(Path.home()))
-                return Path(raw) / "YTDL Studio"
+                return Path(raw) / "YTDock"
     except OSError:
         pass
-    return Path.home() / "Downloads" / "YTDL Studio"
+    return Path.home() / "Downloads" / "YTDock"
 
 
 @dataclass(frozen=True)
@@ -84,7 +95,7 @@ class AppPaths:
 
     @property
     def database_path(self) -> Path:
-        return self.data_dir / "ytdl-studio.db"
+        return self.data_dir / "ytdock.db"
 
     @property
     def log_dir(self) -> Path:

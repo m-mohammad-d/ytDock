@@ -55,7 +55,7 @@ class Database:
             with self.engine.begin() as connection:
                 current = connection.execute(text("PRAGMA user_version")).scalar_one()
                 if current > SCHEMA_VERSION:
-                    raise DatabaseError("This database requires a newer version of YTDL Studio.")
+                    raise DatabaseError("This database requires a newer version of YTDock.")
                 Base.metadata.create_all(connection)
                 if current < SCHEMA_VERSION:
                     self._migrate(connection, current)

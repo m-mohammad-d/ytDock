@@ -19,7 +19,7 @@ from ytdl_studio.utils.paths import AppPaths
 
 @pytest.mark.integration
 @pytest.mark.skipif(
-    os.getenv("YTDL_STUDIO_INTEGRATION") != "1" or not shutil.which("yt-dlp"),
+    os.getenv("YTDOCK_INTEGRATION") != "1" or not shutil.which("yt-dlp"),
     reason="Requires opt-in and yt-dlp",
 )
 def test_transfer_restart(qapp, qtbot, tmp_path, monkeypatch):
@@ -113,7 +113,7 @@ def test_transfer_restart(qapp, qtbot, tmp_path, monkeypatch):
 
 @pytest.mark.integration
 @pytest.mark.skipif(
-    os.getenv("YTDL_STUDIO_INTEGRATION") != "1"
+    os.getenv("YTDOCK_INTEGRATION") != "1"
     or not all(shutil.which(exe) for exe in ("yt-dlp", "ffmpeg")),
     reason="Requires opt-in, yt-dlp and FFmpeg",
 )

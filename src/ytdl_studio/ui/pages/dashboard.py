@@ -206,7 +206,7 @@ class DashboardPage(QWidget):
         hero_text.setSpacing(8)
         hero_text.addWidget(label("Bring any video or audio offline.", "hero_title", wrap=True))
         hero_text.addWidget(label(
-            "Paste a link, pick a format, and let YTDL Studio run yt-dlp with real progress, resumable queues, and full access to advanced options.",
+            "Paste a link, pick a format, and let YTDock run yt-dlp with real progress, resumable queues, and full access to advanced options.",
             "hero_text", wrap=True,
         ))
         hero_buttons = QHBoxLayout()

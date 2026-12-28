@@ -246,7 +246,7 @@ class YtDlpInfo:
     def source_label(self) -> str:
         return {
             "configured": "Configured path",
-            "bundled": "Bundled with YTDL Studio",
+            "bundled": "Bundled with YTDock",
             "path": "System PATH",
             "missing": "Not found",
         }.get(self.source, self.source)

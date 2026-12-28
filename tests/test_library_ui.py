@@ -35,7 +35,7 @@ from ytdl_studio.ui.theme import ThemeManager
 def context(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qtbot):
     del qtbot
     monkeypatch.setenv("HOME", str(tmp_path))
-    monkeypatch.setenv("YTDL_STUDIO_DATA_DIR", str(tmp_path / "data"))
+    monkeypatch.setenv("YTDOCK_DATA_DIR", str(tmp_path / "data"))
     app = ApplicationContext()
     yield app
     app.downloads._tasks.clear()

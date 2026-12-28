@@ -33,7 +33,6 @@ from ytdl_studio.core.application import ApplicationContext
 from ytdl_studio.core.config import (
     SUPPORTED_AUDIO_FORMATS,
     SUPPORTED_CONTAINERS,
-    SUPPORTED_SUBTITLE_FORMATS,
 )
 from ytdl_studio.core.exceptions import ValidationError, YtdlStudioError
 from ytdl_studio.downloads.format_selector import (
@@ -437,7 +436,7 @@ class NewDownloadPage(QWidget):
         title_col.setSpacing(1)
         title_col.addWidget(label("Format & quality", "h2"))
         title_col.addWidget(label(
-            "Available qualities are detected from the link itself. Pick what you want and YTDL Studio selects compatible streams automatically.",
+            "Available qualities are detected from the link itself. Pick what you want and YTDock selects compatible streams automatically.",
             "muted", wrap=True,
         ))
         head.addLayout(title_col, 1)
@@ -2487,7 +2486,7 @@ class NewDownloadPage(QWidget):
                 merge_container = merge_override or container
             elif merge_override:
                 merge_container = merge_override
-        return DownloadOptions(
+        options = DownloadOptions(
             output_dir=self.output_dir.text().strip(),
             output_template=self.output_template.text().strip(),
             format_selector=self._current_selector(),

@@ -1,6 +1,6 @@
 # YTDock
 
-**YTDock** is the repository and project name used here. The desktop application itself identifies as **YTDL Studio**: Python package `ytdl-studio`, GUI command `ytdl-studio`, console command `ytdl-studio-cli`, and build artifacts named `YTDLStudio*`. No `ytdock` package or executable exists.
+**YTDock** is the application and packaging name used across every platform: Python package `ytdock`, GUI command `ytdock`, console command `ytdock-cli`, frozen executable `YTDock`, and distribution artifacts named `YTDock-*`.
 
 A cross-platform Qt desktop front end for [yt-dlp](https://github.com/yt-dlp/yt-dlp): inspect links, choose formats, queue and monitor downloads, and manage completed media locally.
 
@@ -10,11 +10,11 @@ A cross-platform Qt desktop front end for [yt-dlp](https://github.com/yt-dlp/yt-
 
 ## Screenshots
 
-![YTDL Studio Home page with the Quick download form and an empty queue; yt-dlp is not detected](docs/dashboard.png)
+![YTDock Home page with the Quick download form and an empty queue; yt-dlp is not detected](docs/dashboard.png)
 
 *Home → Quick download with an empty queue, shown before yt-dlp is configured. This and the following image are offscreen Qt renders with no account or production data.*
 
-![YTDL Studio Settings page on the General tab](docs/settings.png)
+![YTDock Settings page on the General tab](docs/settings.png)
 
 *Settings → General. Changes on this page are saved immediately.*
 
@@ -63,19 +63,17 @@ A cross-platform Qt desktop front end for [yt-dlp](https://github.com/yt-dlp/yt-
 
 ## Overview
 
-YTDL Studio wraps an external `yt-dlp` executable in a PySide6 desktop interface and stores its queue, history, and settings in a local SQLite database. It can analyze links asynchronously, build yt-dlp argument lists directly without a shell, run transfers through managed child processes, and display progress, logs, thumbnails, and results. A separate **CLI Console** exposes raw yt-dlp arguments, and an **Advanced** page exposes structured yt-dlp options that do not fit the standard form.
+YTDock wraps an external `yt-dlp` executable in a PySide6 desktop interface and stores its queue, history, and settings in a local SQLite database. It can analyze links asynchronously, build yt-dlp argument lists directly without a shell, run transfers through managed child processes, and display progress, logs, thumbnails, and results. A separate **CLI Console** exposes raw yt-dlp arguments, and an **Advanced** page exposes structured yt-dlp options that do not fit the standard form.
 
 The application does **not** bundle yt-dlp, FFmpeg, FFprobe, or a JavaScript runtime by default. Those are separate tools that you install and point the app to when they are not found automatically. Download only media you own or have permission to download, and follow the terms of the sites you use.
 
 ### Release status and platform coverage
 
-| Platform | Packaging code in this repository | Verification status |
+| Platform | Distribution format | Verification status |
 |---|---|---|
-| Linux x86-64 | Wheel, sdist, PyInstaller directory, AppImage script | Unit and integration tests, temporary virtual-environment install, engine detection, and a loopback HTTP transfer were exercised. The AppImage received an extracted smoke check only; native display and FUSE mounting are unverified. |
-| Windows | PyInstaller executable and Inno Setup recipe | Build, installation, upgrade, and runtime are unverified. |
-| macOS | App bundle and DMG workflow | Intel and Apple Silicon builds, installation, signing, notarization, and runtime are unverified. |
-
-The current version is `1.0.0`. Candidate artifact names under `dist/` are `YTDLStudio-1.0.0-linux-x86_64.AppImage`, `YTDLStudio/`, `ytdl_studio-1.0.0-py3-none-any.whl`, `ytdl_studio-1.0.0.tar.gz`, and `SHA256SUMS`. CI uploads candidate artifacts only; it does not publish releases or store signing keys. See [`docs/RELEASE.md`](docs/RELEASE.md), [`docs/AUDIT.md`](docs/AUDIT.md), and [`CHANGELOG.md`](CHANGELOG.md) for the assessment history and open gates.
+| Linux x86-64 | AppImage only | Unit and UI tests, local frozen build, AppImage build, `--version`, and extracted launch checks were exercised locally. Native display and FUSE mounting are unverified. |
+| Windows x64 | Inno Setup installer EXE only | Installer and metadata configuration validated locally; native build, installation, upgrade, and runtime are unverified. |
+| macOS arm64 / x86_64 | Application bundle in DMG only | Bundle metadata and DMG workflow configuration validated locally; native Intel/Apple Silicon builds, installation, signing, notarization, and runtime are unverified. |
 
 ## Features
 
@@ -151,7 +149,7 @@ Install yt-dlp and FFmpeg using trusted packages or official builds for your pla
 
 Recent yt-dlp releases require a JavaScript runtime for some YouTube challenges. Only Deno is enabled by yt-dlp by default, so a machine with Node.js, Bun, or QuickJS can otherwise fail with “Requested format is not available”.
 
-YTDL Studio detects runtimes in this order:
+YTDock detects runtimes in this order:
 
 1. `deno`
 2. `node`
@@ -168,27 +166,27 @@ There is no published release or PyPI package. Use a local candidate build, a CI
 
 After building locally or obtaining a trusted CI candidate artifact, the files live under `dist/`:
 
-- `YTDLStudio-1.0.0-linux-x86_64.AppImage`
+- `YTDock-1.0.0-linux-x86_64.AppImage`
 - `SHA256SUMS`
 
 Verify the checksum before running the file. From the directory containing the artifact and `SHA256SUMS`:
 
 ```sh
 sha256sum -c SHA256SUMS --ignore-missing
-chmod +x YTDLStudio-1.0.0-linux-x86_64.AppImage
-./YTDLStudio-1.0.0-linux-x86_64.AppImage
+chmod +x YTDock-1.0.0-linux-x86_64.AppImage
+./YTDock-1.0.0-linux-x86_64.AppImage
 ```
 
 If FUSE is unavailable, extract the AppImage into a fresh directory with enough free space and run the extracted `AppRun`:
 
 ```sh
-mkdir -p /tmp/ytdl-studio-appimage
-cd /tmp/ytdl-studio-appimage
-/path/to/YTDLStudio-1.0.0-linux-x86_64.AppImage --appimage-extract
+mkdir -p /tmp/ytdock-appimage
+cd /tmp/ytdock-appimage
+/path/to/YTDock-1.0.0-linux-x86_64.AppImage --appimage-extract
 ./squashfs-root/AppRun
 ```
 
-Only the extracted smoke check has been performed on the candidate. Native display, FUSE mounting, and older Linux distributions are unverified. The optional Qt TIFF image plugin may need `libtiff.so.5` on the host. See [`docs/RELEASE.md`](docs/RELEASE.md) for environment caveats.
+Only local command-line and extracted smoke checks have been performed. Native display, FUSE mounting, and older Linux distributions are unverified. The optional Qt TIFF image plugin may need `libtiff.so.5` on the host. Windows installer and macOS DMG packaging inputs are configured in the build scripts and workflow.
 
 ### Python package from source
 
@@ -198,7 +196,7 @@ Use Python 3.13 or 3.14 and a virtual environment. From the repository root on L
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install .
-ytdl-studio
+ytdock
 ```
 
 On Windows PowerShell:
@@ -207,10 +205,10 @@ On Windows PowerShell:
 python -m venv .venv
 .venv\Scripts\Activate.ps1
 python -m pip install .
-ytdl-studio
+ytdock
 ```
 
-`python -m pip install .` installs the project from the local checkout; no PyPI release is available. A locally built wheel can be installed with `pip` instead. The GUI command is `ytdl-studio`; `ytdl-studio-cli` launches the same application with console logging. On Windows, `ytdl-studio` is a windowed GUI entry point without console log output, while `ytdl-studio-cli` is the console-script equivalent.
+`python -m pip install .` installs the project from the local checkout; no PyPI release is available. A locally built wheel can be installed with `pip` instead. The GUI command is `ytdock`; `ytdock-cli` launches the same application with console logging. On Windows, `ytdock` is a windowed GUI entry point without console log output, while `ytdock-cli` is the console-script equivalent.
 
 ### Command-line options
 
@@ -218,11 +216,11 @@ Both entry points accept the same application options and forward unrecognized a
 
 | Option | Behavior |
 |---|---|
-| `ytdl-studio` | Start the GUI with console logging disabled on Windows. |
-| `ytdl-studio-cli` | Start the application with console logging enabled. |
-| `--version` | Print `YTDL Studio 1.0.0` and exit. |
+| `ytdock` | Start the GUI with console logging disabled on Windows. |
+| `ytdock-cli` | Start the application with console logging enabled. |
+| `--version` | Print `YTDock 1.0.0` and exit. |
 | `--diagnostics` | Detect engines, print an environment/configuration diagnostics report, and exit without opening a window. |
-| `--data-dir PATH` | Use `PATH` for the database, logs, and settings by setting `YTDL_STUDIO_DATA_DIR` for this process. |
+| `--data-dir PATH` | Use `PATH` for the database, logs, and settings by setting `YTDOCK_DATA_DIR` for this process. |
 | `-h`, `--help` | Show application argument help. |
 
 ## Usage Guide
@@ -345,11 +343,11 @@ Sensitive values are masked in command previews, logs, and CLI output. Fields ma
 
 | Data | Environment override | Default location |
 |---|---|---|
-| Settings database and logs | `YTDL_STUDIO_DATA_DIR` or `--data-dir PATH` | Linux: `${XDG_DATA_HOME:-~/.local/share}/ytdl-studio` · Windows: `%APPDATA%\YTDLStudio` · macOS: `~/Library/Application Support/YTDL Studio` |
-| Thumbnail cache | `YTDL_STUDIO_CACHE_DIR` | Linux: `${XDG_CACHE_HOME:-~/.cache}/ytdl-studio` · Windows: `%LOCALAPPDATA%\YTDLStudio\cache` · macOS: `~/Library/Caches/YTDL Studio` |
-| Default downloads | `YTDL_STUDIO_DOWNLOAD_DIR` | Linux: XDG download directory + `/YTDL Studio` (fallback `~/Downloads/YTDL Studio`) · Windows: `%USERPROFILE%\Downloads\YTDL Studio` · macOS: `~/Downloads/YTDL Studio` |
+| Settings database and logs | `YTDOCK_DATA_DIR` or `--data-dir PATH` | Linux: `${XDG_DATA_HOME:-~/.local/share}/ytdock` · Windows: `%APPDATA%\YTDock` · macOS: `~/Library/Application Support/YTDock` |
+| Thumbnail cache | `YTDOCK_CACHE_DIR` | Linux: `${XDG_CACHE_HOME:-~/.cache}/ytdock` · Windows: `%LOCALAPPDATA%\YTDock\cache` · macOS: `~/Library/Caches/YTDock` |
+| Default downloads | `YTDOCK_DOWNLOAD_DIR` | Linux: XDG download directory + `/YTDock` (fallback `~/Downloads/YTDock`) · Windows: `%USERPROFILE%\Downloads\YTDock` · macOS: `~/Downloads/YTDock` |
 
-- The data directory contains `ytdl-studio.db` (SQLite with WAL mode) and `logs/` (JSON-line rotating log files).
+- The data directory contains `ytdock.db` (SQLite with WAL mode) and `logs/` (JSON-line rotating log files).
 - The cache directory contains `thumbnails/`. Thumbnail files are fetched over HTTP(S) from media metadata sources and cached under hashed names.
 - On POSIX platforms, the app makes a best-effort attempt to create data/cache directories with `0700` permissions and the database with `0600`.
 - The database and exports are local **plaintext**. They can contain source URLs, titles, output paths, per-task arguments, and settings. Back up the data directory with the app closed before upgrades, and keep diagnostics, logs, and exports private.
@@ -359,7 +357,7 @@ Sensitive values are masked in command previews, logs, and CLI output. Fields ma
 ### Security boundaries and limitations
 
 - Argument lists are passed directly to `QProcess`; the app does not invoke a shell.
-- Recognized sensitive values are rejected at task, settings, and CLI preset persistence boundaries, and redaction is applied to logs, diagnostics, previews, and CLI output. This is not a comprehensive security certification; see [`docs/AUDIT.md`](docs/AUDIT.md) and [`docs/RELEASE.md`](docs/RELEASE.md).
+- Recognized sensitive values are rejected at task, settings, and CLI preset persistence boundaries, and redaction is applied to logs, diagnostics, previews, and CLI output. This is not a comprehensive security certification
 - Managed downloads inherit the permissions of the user running the app. yt-dlp, FFmpeg, and configured JavaScript runtimes are external executables; install trusted copies.
 - Custom yt-dlp arguments, raw CLI mode, the CLI Console, post-processors, and `netrc_cmd` can execute external programs or modify files without sandboxing.
 
@@ -367,7 +365,7 @@ Sensitive values are masked in command previews, logs, and CLI output. Fields ma
 
 These are explicit gaps from the candidate assessment, not planned features:
 
-- **Release gate:** [`docs/RELEASE.md`](docs/RELEASE.md) states **NOT READY FOR RELEASE**. No release is published; the repository contains only a candidate build workflow, and no release publishing or signing workflow has been exercised.
+- **Release gate:** No release is published; the repository contains only a candidate build workflow, and no release publishing or signing workflow has been exercised.
 - **Platforms:** Linux x86-64 has limited local evidence. Windows and macOS packaging, installation, upgrade, signing, notarization, and runtime behavior are unverified.
 - **Media coverage:** There is no live YouTube, private-media, or subtitle-extraction evidence in the recorded tests. Real adaptive merges, resume after interruption, and large-queue stress need further testing.
 - **AppImage:** Only an extracted smoke check was performed. Native display and FUSE mounting are unverified; the build host uses recent glibc, and a missing `libtiff.so.5` can affect the optional Qt TIFF plugin. FFprobe was unavailable on the test host.
@@ -384,9 +382,9 @@ These are explicit gaps from the candidate assessment, not planned features:
 - **Audio, merging, embedding, or subtitle conversion is unavailable.** Install FFmpeg and FFprobe or set their paths under **Settings → Dependencies**. Single-file video downloads can work without FFmpeg; audio extraction, stream merging, embedding, subtitle conversion, and SponsorBlock removal cannot. Confirm encoder support in the Dependencies tab.
 - **A download fails or finishes with errors.** Open **Downloads → Active** or **History** and choose **Details & log**. Failed tasks may retry automatically up to the configured limit. For playlists, **Completed with errors** means some items failed; inspect the task items and log.
 - **A paused or interrupted task does not resume cleanly.** Pause is POSIX-only, and partial resumption depends on the server. Cancel and retry, or let startup recovery requeue interrupted tasks. Check the task log for HTTP or extraction errors.
-- **The AppImage does not start.** Confirm the file is executable, verify its checksum, and ensure it is x86-64. If FUSE is unavailable, use the `--appimage-extract` procedure above. Older glibc versions and missing host libraries can prevent startup; see [`docs/RELEASE.md`](docs/RELEASE.md).
-- **Where are the database and logs?** Run `ytdl-studio-cli --diagnostics` to print detected engines, paths, and environment information, or use **Settings → Diagnostics → Open data folder** / **Open log folder**. Keep diagnostics private because they describe local paths and configuration.
-- **Reset or isolate the application.** Use **Settings → Diagnostics → Reset all settings…** to restore defaults without deleting history or files. For a separate profile, set `YTDL_STUDIO_DATA_DIR`, `YTDL_STUDIO_CACHE_DIR`, and `YTDL_STUDIO_DOWNLOAD_DIR` to new empty folders before launching, or pass `--data-dir PATH` for the database/log/settings directory. Back up the data directory with the app closed before upgrading.
+- **The AppImage does not start.** Confirm the file is executable, verify its checksum, and ensure it is x86-64. If FUSE is unavailable, use the `--appimage-extract` procedure above. Older glibc versions and missing host libraries can prevent startup.
+- **Where are the database and logs?** Run `ytdock-cli --diagnostics` to print detected engines, paths, and environment information, or use **Settings → Diagnostics → Open data folder** / **Open log folder**. Keep diagnostics private because they describe local paths and configuration.
+- **Reset or isolate the application.** Use **Settings → Diagnostics → Reset all settings…** to restore defaults without deleting history or files. For a separate profile, set `YTDOCK_DATA_DIR`, `YTDOCK_CACHE_DIR`, and `YTDOCK_DOWNLOAD_DIR` to new empty folders before launching, or pass `--data-dir PATH` for the database/log/settings directory. Back up the data directory with the app closed before upgrading.
 - **An update check fails or an update does not install.** Checks use the GitHub releases API and require network access. **Update yt-dlp now** runs `yt-dlp -U` and only works for self-updating builds the user can write to; in that case update yt-dlp with the package manager or installer that provided it.
 
 ## Development and Testing
@@ -394,55 +392,59 @@ These are explicit gaps from the candidate assessment, not planned features:
 Python 3.13 or 3.14 is required. From the repository root:
 
 ```sh
-python3 -m pip install -e '.[dev]' build ruff
+python3 -m pip install -e '.[dev,packaging]' build ruff
 python3 -m ruff check --select F,I src tests scripts
 QT_QPA_PLATFORM=offscreen python3 -m pytest -q
-YTDL_STUDIO_INTEGRATION=1 QT_QPA_PLATFORM=offscreen python3 -m pytest -q
+YTDOCK_INTEGRATION=1 QT_QPA_PLATFORM=offscreen python3 -m pytest -q
 ```
 
 - Unit and UI tests run with the Qt `offscreen` platform plugin, so no display is required. The test suite covers core behavior, transfer logic, dynamic format handling, download UI, and library UI.
-- Integration tests are opt-in with `YTDL_STUDIO_INTEGRATION=1`. They use a loopback HTTP server and external executables on `PATH`; tests are skipped unless the variable is set and the required `yt-dlp` (and `ffmpeg`, where applicable) is available.
+- Integration tests are opt-in with `YTDOCK_INTEGRATION=1`. They use a loopback HTTP server and external executables on `PATH`; tests are skipped unless the variable is set and the required `yt-dlp` (and `ffmpeg`, where applicable) is available.
 - On a minimal Linux environment, Qt may need additional system libraries such as `libegl1`, `libxkbcommon0`, `libxkbcommon-x11-0`, `libxcb-cursor0`, `libxcb-icccm4`, `libxcb-keysyms1`, and `libxcb-xkb1`.
 - There is no static type-checking configuration in this repository.
 
 ### Building candidate artifacts
 
 ```sh
-python3 -m pip install -e '.[dev,packaging]' build
+python3 -m pip install -e '.[dev,packaging]' build ruff
 python3 -m build
 python3 scripts/freeze.py
 bash scripts/appimage.sh
 python3 scripts/checksums.py
 ```
 
-- `python3 -m build` produces the sdist and wheel under `dist/`.
-- `python3 scripts/freeze.py` runs PyInstaller into `dist/YTDLStudio/` (on Windows, onefile `YTDLStudio.exe`; on macOS, `YTDLStudio.app`). It includes `LICENSE` and application resources and excludes `yt_dlp`, `pytest`, and `imageio_ffmpeg`. Work in a clean checkout because freezing replaces existing build output.
-- `bash scripts/appimage.sh` requires Linux x86-64, `curl`, and `squashfs-tools`, and expects the frozen `dist/YTDLStudio` directory. It pins the AppImage type-2 runtime to SHA-256 `617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46`. If the upstream continuous runtime rotates, verify a replacement independently before changing the digest, or supply a matching file with the `RUNTIME` environment variable.
-- `python3 scripts/checksums.py` writes `dist/SHA256SUMS` for `.whl`, `.tar.gz`, `.AppImage`, `.dmg`, and `.exe` files. `scripts/installer.iss` is the Inno Setup recipe for Windows; the macOS DMG is assembled by the CI workflow with `hdiutil`.
+- Set `YTDOCK_BUILD_VERSION=MAJOR.MINOR.PATCH` to override the source default in `src/ytdl_studio/_version.py` without editing tracked files. The override flows into Python package metadata, the frozen executable, platform packages, and `--version`. Without it, `latest` resolves to the source default.
+- `python3 -m build` produces the sdist and wheel under `dist/` to validate Python package metadata. Those files are not platform distribution artifacts and are not uploaded by CI.
+- `python3 scripts/freeze.py` runs PyInstaller into `dist/YTDock/` on Linux, single-file `dist/YTDock.exe` on Windows, and `dist/YTDock.app` on macOS. The frozen bundle includes `LICENSE`, the runtime PNG icon, and the build-version file, and excludes `yt_dlp`, `pytest`, and `imageio_ffmpeg`. Platform icons are embedded in the Windows executable, macOS bundle, Windows installer, and Linux AppImage. Work in a clean checkout because freezing replaces existing build output.
+- `bash scripts/appimage.sh` requires Linux x86-64, `curl`, and `squashfs-tools`, and expects the frozen `dist/YTDock` directory. It produces only `dist/YTDock-{VERSION}-linux-x86_64.AppImage` with application ID `com.ytdock.YTDock`, the `.desktop` entry, `.DirIcon`, and icon files. It pins the AppImage type-2 runtime to SHA-256 `617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46`. If the upstream continuous runtime rotates, verify a replacement independently before changing the digest, or supply a matching file with the `RUNTIME` environment variable.
+- `scripts/installer.iss` is the Inno Setup recipe for the single Windows distribution artifact, `dist/YTDock-{VERSION}-windows-x64-setup.exe`; build it with `ISCC.exe /DVersion=<VERSION> scripts\installer.iss`. It embeds `icon.ico`, creates Start menu/optional desktop shortcuts with the application icon, registers the uninstaller, and installs only the frozen executable and `LICENSE`.
+- The macOS DMG workflow packages `dist/YTDock.app` plus an `/Applications` shortcut as `dist/YTDock-{VERSION}-macos-{arm64|x86_64}.dmg`. The bundle uses `com.ytdock.YTDock`, `CFBundleExecutable=YTDock`, and `icon.icns`. Signing and notarization are not configured.
+- `python3 scripts/checksums.py` writes `dist/SHA256SUMS` for final distribution packages only (`.AppImage`, Windows setup `.exe`, and `.dmg`), excluding wheels, sdists, frozen directories, and standalone executables.
 
 ### Recorded test evidence
 
-[`docs/RELEASE.md`](docs/RELEASE.md) reports one integration-enabled Linux x86-64 run: **36 passed, 0 failed, 0 skipped** with Python 3.14.4, PySide6 Essentials 6.10.2, SQLAlchemy 2.0.59, pytest 9.2.0, yt-dlp 2026.12.12, and FFmpeg 7.0.2-static, using local fixtures and a loopback server. Ruff, `pip check`, and `git diff --check` passed locally. These results are limited to that environment and do not close the release gates above.
+The latest integration-enabled Linux x86-64 run passed **111 tests, 0 failed, 0 skipped** with Python 3.14.4, PySide6 Essentials 6.10.3, SQLAlchemy 2.0.59, pytest 9.2.0, yt-dlp 2026.12.12, and FFmpeg 8.0.1-3ubuntu2, using local fixtures and a loopback server. Ruff F/I checks, `pip check`, and `git diff --check` passed locally, along with Linux frozen/AppImage build and extracted smoke checks. These results are limited to that environment and do not close the release gates above.
 
 ### Continuous integration
 
-[`.github/workflows/build.yml`](.github/workflows/build.yml) runs on `workflow_dispatch` and pull requests across Ubuntu 24.04, Windows 2025, macOS 15, and macOS 15 Intel with Python 3.14. It installs dependencies, runs ruff and pytest, builds sdist/wheel, freezes the app, builds candidate platform packages, generates checksums, and uploads artifacts. It does not publish a release.
+[`.github/workflows/build.yml`](.github/workflows/build.yml) runs on `workflow_dispatch` and pull requests across Ubuntu 24.04, Windows 2025, macOS 15, and macOS 15 Intel with Python 3.14. The manual `version` input defaults to `latest` (the source default) and accepts `MAJOR.MINOR.PATCH`; the resolved version is exported as `YTDOCK_BUILD_VERSION` for every build step so package metadata, frozen executables, installers, bundles, DMG filenames, and `--version` agree. Each job installs dependencies, runs ruff and pytest, builds the Python distribution for metadata validation, freezes the app, builds and verifies the platform package (AppImage, Windows installer EXE, or macOS DMG), generates `SHA256SUMS`, and uploads only the final platform package plus checksums, `LICENSE`, and `README.md`. It does not upload intermediate executables or Python distributions, and it does not publish a release.
 
 ## Project Structure
 
 ```text
 .
 ├── assets/                      # Project icons used for packaging
-├── docs/                        # Screenshots, release assessment, audit notes
-│   ├── AUDIT.md
-│   ├── RELEASE.md
+├── docs/                        # Screenshots and audit notes
 │   ├── dashboard.png
 │   └── settings.png
+├── packaging/
+│   └── YTDock.spec              # Shared PyInstaller definition
 ├── scripts/
 │   ├── appimage.sh              # AppImage assembly and runtime checksum
+│   ├── build_config.py          # Shared branding, version, and artifact naming
 │   ├── checksums.py             # dist/SHA256SUMS generation
-│   ├── freeze.py                # PyInstaller build
-│   ├── generate_icons.py        # Icon generation helper
+│   ├── freeze.py                # PyInstaller build wrapper
+│   ├── generate_icons.py        # PNG/ICO/ICNS icon generation helper
 │   └── installer.iss            # Inno Setup recipe
 ├── src/ytdl_studio/
 │   ├── app.py, main.py          # Launch argument handling and entry points
@@ -455,11 +457,11 @@ python3 scripts/checksums.py
 │   ├── utils/                   # Paths, validation, redaction, formatting, logging
 │   └── resources/               # Application icons
 ├── tests/                       # pytest unit, UI, transfer, and integration tests
-├── .github/workflows/build.yml  # Candidate build matrix
-├── CHANGELOG.md
+├── .github/workflows/build.yml  # Cross-platform package build matrix
 ├── LICENSE
 ├── MANIFEST.in
 ├── pyproject.toml
+├── setup.py                     # Applies build-time version override to package metadata
 └── README.md
 ```
 
@@ -469,12 +471,11 @@ This is a pre-release project with open release gates. Before large changes, ope
 
 - Keep changes focused and consistent with the existing PySide6/SQLAlchemy structure.
 - Run `python3 -m ruff check --select F,I src tests scripts` and the offscreen test suite before submitting; add tests for behavior changes.
-- Update [`docs/RELEASE.md`](docs/RELEASE.md) and [`CHANGELOG.md`](CHANGELOG.md) when a change affects release claims or user-facing behavior.
 - Do not commit credentials, cookie files, `.netrc`, private keys, downloaded media, local databases, logs, or real account URLs. Review screenshots and diagnostics before attaching them to an issue.
 - Changes involving secret handling, custom commands, external tools, or file deletion should describe the security impact and manual verification performed.
 
 ## License
 
-YTDL Studio is released under the [MIT License](LICENSE). Copyright (c) 2026 YTDL Studio Contributors.
+YTDock is released under the [MIT License](LICENSE). Copyright (c) 2026 YTDock Contributors.
 
 Qt/PySide6, Python, setuptools, PyInstaller, Pillow, pytest, yt-dlp, FFmpeg, AppImage tooling, and JavaScript runtimes are separate projects with their own licensing terms. yt-dlp is Unlicense-based; FFmpeg licensing depends on the build you install.

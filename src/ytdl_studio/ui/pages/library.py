@@ -1149,7 +1149,7 @@ class LibraryPage(QWidget):
             return
         default_dir = Path(self._app.settings.get_str("download.directory")).expanduser()
         path, _filter = QFileDialog.getSaveFileName(
-            self, "Export library playlist", str(default_dir / "ytdl-studio-library.m3u"),
+            self, "Export library playlist", str(default_dir / "ytdock-library.m3u"),
             "M3U playlists (*.m3u)",
         )
         if not path:

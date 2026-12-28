@@ -3,13 +3,13 @@ requires = ["setuptools>=77,<82"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "ytdl-studio"
-version = "1.0.0"
-description = "A polished, cross-platform desktop download manager and graphical front-end for yt-dlp."
+name = "ytdock"
+dynamic = ["version"]
+description = "A desktop interface for yt-dlp"
 readme = "README.md"
 requires-python = ">=3.13"
 license = "MIT"
-authors = [{ name = "YTDL Studio Contributors" }]
+authors = [{ name = "YTDock Contributors" }]
 keywords = ["yt-dlp", "download-manager", "desktop", "PySide6", "Qt"]
 classifiers = [
   "Development Status :: 4 - Beta",
@@ -39,11 +39,15 @@ packaging = [
   "Pillow>=11,<13",
 ]
 
+[project.urls]
+Homepage = "https://github.com/m-mohammad-d/ytDock"
+Repository = "https://github.com/m-mohammad-d/ytDock"
+
 [project.gui-scripts]
-ytdl-studio = "ytdl_studio.main:main"
+ytdock = "ytdl_studio.main:main"
 
 [project.scripts]
-ytdl-studio-cli = "ytdl_studio.main:cli_main"
+ytdock-cli = "ytdl_studio.main:cli_main"
 
 [tool.setuptools]
 package-dir = { "" = "src" }
@@ -59,7 +63,7 @@ testpaths = ["tests"]
 addopts = "-ra"
 qt_api = "pyside6"
 markers = [
-  "integration: tests that require network access or real yt-dlp (opt-in with YTDL_STUDIO_INTEGRATION=1)",
+  "integration: tests that require network access or real yt-dlp (opt-in with YTDOCK_INTEGRATION=1)",
 ]
 
 [tool.coverage.run]

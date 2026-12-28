@@ -1,4 +1,4 @@
-"""YTDL Studio — a desktop front-end for yt-dlp."""
+"""YTDock — a desktop interface for yt-dlp."""
 
 from ytdl_studio.core.config import APP_VERSION as __version__
 

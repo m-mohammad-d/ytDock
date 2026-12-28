@@ -12,6 +12,8 @@ from urllib.parse import urlsplit
 from PySide6.QtCore import QObject, QUrl, Signal
 from PySide6.QtNetwork import QNetworkAccessManager, QNetworkReply, QNetworkRequest
 
+from ytdl_studio.core.config import APP_NAME, APP_VERSION
+
 logger = logging.getLogger(__name__)
 
 _MAX_THUMBNAIL_BYTES = 12 * 1024 * 1024
@@ -72,7 +74,10 @@ class ThumbnailService(QObject):
         if key in self._pending:
             return key
         request = QNetworkRequest(QUrl(candidate))
-        request.setRawHeader(b"User-Agent", b"YTDL Studio/1.0 (thumbnail cache)")
+        request.setRawHeader(
+            b"User-Agent",
+            f"{APP_NAME}/{APP_VERSION} (thumbnail cache)".encode("ascii", "ignore"),
+        )
         request.setTransferTimeout(15000)
         reply = self._nam.get(request)
         self._pending[key] = [reply]

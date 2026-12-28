@@ -6,18 +6,33 @@ Only immutable configuration lives here. User-editable values are owned by
 
 from __future__ import annotations
 
+import sys
+from importlib.metadata import PackageNotFoundError
+from importlib.metadata import version as distribution_version
 from pathlib import Path
 
-APP_NAME = "YTDL Studio"
-APP_SLUG = "ytdl-studio"
-APP_VERSION = "1.0.0"
-APP_ORG = "YTDL Studio"
-APP_DESCRIPTION = "A polished desktop front-end for yt-dlp"
-APP_URL = "https://github.com/m-mohammad-d/ytDock"
+from ytdl_studio._version import __version__ as _DEFAULT_VERSION
 
-# Environment variable used by tests and portable installs to redirect all
-# writable application data to an isolated directory.
-DATA_DIR_ENV = "YTDL_STUDIO_DATA_DIR"
+APP_NAME = "YTDock"
+APP_ID = "com.ytdock.YTDock"
+APP_SLUG = "ytdock"
+APP_ORG = "YTDock"
+APP_PUBLISHER = "YTDock Contributors"
+APP_COPYRIGHT = "Copyright (c) 2026 YTDock Contributors"
+APP_DESCRIPTION = "A desktop interface for yt-dlp"
+APP_URL = "https://github.com/m-mohammad-d/ytDock"
+DISTRIBUTION_NAME = "ytdock"
+MACOS_MIN_VERSION = "13.0"
+
+# Environment variables used by tests and portable installs to redirect all
+# writable application data to an isolated directory. Legacy YTDL_STUDIO_*
+# names remain accepted as fallbacks for existing development profiles.
+DATA_DIR_ENV = "YTDOCK_DATA_DIR"
+CACHE_DIR_ENV = "YTDOCK_CACHE_DIR"
+DOWNLOAD_DIR_ENV = "YTDOCK_DOWNLOAD_DIR"
+LEGACY_DATA_DIR_ENV = "YTDL_STUDIO_DATA_DIR"
+LEGACY_CACHE_DIR_ENV = "YTDL_STUDIO_CACHE_DIR"
+LEGACY_DOWNLOAD_DIR_ENV = "YTDL_STUDIO_DOWNLOAD_DIR"
 
 DEFAULT_OUTPUT_TEMPLATE = "%(title)s [%(id)s].%(ext)s"
 DEFAULT_FORMAT = "bv*+ba/b"
@@ -35,6 +50,27 @@ BUNDLED_FFPROBE_NAMES = ("ffprobe", "ffprobe.exe")
 MAX_LOG_LINE_LENGTH = 16_000
 
 
+def _resolve_app_version() -> str:
+    """Resolve the runtime version from a frozen build, package metadata, or source."""
+
+    bundle_dir = getattr(sys, "_MEIPASS", None)
+    if bundle_dir:
+        try:
+            value = (Path(bundle_dir) / "build_version.txt").read_text(encoding="utf-8").strip()
+        except OSError:
+            pass
+        else:
+            if value:
+                return value
+    try:
+        return distribution_version(DISTRIBUTION_NAME)
+    except PackageNotFoundError:
+        return _DEFAULT_VERSION
+
+
+APP_VERSION = _resolve_app_version()
+
+
 def project_root() -> Path:
     """Return the repository root when running from a source checkout."""
 
@@ -48,14 +84,14 @@ def project_root() -> Path:
 def resource_path(*parts: str) -> Path:
     """Locate a packaged resource in source and frozen (PyInstaller) modes."""
 
-    import sys
-
     relative = Path(*parts)
     candidates: list[Path] = []
     bundle_dir = getattr(sys, "_MEIPASS", None)
     if bundle_dir:
-        candidates.append(Path(bundle_dir) / relative)
-        candidates.append(Path(bundle_dir) / "assets" / relative)
+        base = Path(bundle_dir)
+        candidates.append(base / relative)
+        candidates.append(base / "assets" / relative)
+        candidates.append(base / "ytdl_studio" / "resources" / relative)
     candidates.append(Path(__file__).resolve().parents[1] / "resources" / relative)
     candidates.append(project_root() / "assets" / relative)
     for candidate in candidates:
