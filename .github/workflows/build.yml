@@ -1,11 +1,10 @@
-
 name: Desktop packages
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version: 'latest' uses the source default, or enter MAJOR.MINOR.PATCH"
+        description: "Release version: latest or MAJOR.MINOR.PATCH"
         required: false
         default: latest
         type: string
@@ -21,38 +20,65 @@ permissions:
 
 jobs:
   version:
+    name: Resolve version
     runs-on: ubuntu-24.04
 
     outputs:
       version: ${{ steps.resolve.outputs.version }}
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout source
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.14"
 
       - name: Resolve build version
         id: resolve
-        env:
-          INPUT_VERSION: ${{ github.event.inputs.version || 'latest' }}
-          GITHUB_REF_TYPE: ${{ github.ref_type }}
-          GITHUB_REF_NAME: ${{ github.ref_name }}
         shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version || 'latest' }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
         run: |
-          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
-            requested="${GITHUB_REF_NAME#v}"
-          else
+          set -Eeuo pipefail
+
+          if [[ "$REF_TYPE" == "tag" ]]; then
+            requested="${REF_NAME#v}"
+          elif [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
             requested="${INPUT_VERSION:-latest}"
+          else
+            requested="latest"
+          fi
+
+          requested="${requested//[[:space:]]/}"
+
+          echo "Event: $GITHUB_EVENT_NAME"
+          echo "Ref type: $REF_TYPE"
+          echo "Ref name: $REF_NAME"
+          echo "Requested version: $requested"
+
+          if [[ "$requested" != "latest" ]]; then
+            if [[ ! "$requested" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+              echo "::error::Invalid version '$requested'. Expected latest or MAJOR.MINOR.PATCH."
+              exit 1
+            fi
           fi
 
           version="$(python scripts/build_config.py resolve-version "$requested")"
 
-          echo "Resolved YTDock build version: $version"
+          if [[ ! "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "::error::Invalid resolved version: $version"
+            exit 1
+          fi
+
+          echo "Resolved version: $version"
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
   package:
+    name: Build ${{ matrix.platform }}
     needs: version
 
     strategy:
@@ -84,13 +110,16 @@ jobs:
       VERSION: ${{ needs.version.outputs.version }}
 
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout source
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+      - name: Set up Python
+        uses: actions/setup-python@v5
         with:
           python-version: "3.14"
 
-      - if: runner.os == 'Linux'
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -103,7 +132,7 @@ jobs:
             libxkbcommon-x11-0 \
             libxcb-keysyms1
 
-      - name: Install dependencies
+      - name: Install Python dependencies
         run: python -m pip install ".[dev]" build ruff
 
       - name: Lint
@@ -119,6 +148,8 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: |
+          set -Eeuo pipefail
+
           artifact="$(python scripts/build_config.py artifact-name linux "$VERSION")"
 
           bash scripts/appimage.sh
@@ -126,18 +157,26 @@ jobs:
           test -f "dist/$artifact"
 
           version_output="$("./dist/$artifact" --appimage-extract-and-run --version)"
-          test "$version_output" = "YTDock $VERSION"
+
+          if [[ "$version_output" != "YTDock $VERSION" ]]; then
+            echo "::error::Unexpected AppImage version: $version_output"
+            exit 1
+          fi
 
       - name: Build and verify macOS DMG
         if: runner.os == 'macOS'
         shell: bash
         run: |
+          set -Eeuo pipefail
+
           app="dist/YTDock.app"
           plist="$app/Contents/Info.plist"
 
           test -x "$app/Contents/MacOS/YTDock"
 
-          test "$("$app/Contents/MacOS/YTDock" --version)" = "YTDock $VERSION"
+          version_output="$("$app/Contents/MacOS/YTDock" --version)"
+
+          test "$version_output" = "YTDock $VERSION"
 
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")" = "com.ytdock.YTDock"
 
@@ -169,6 +208,8 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+
           $versionFile = Join-Path $env:RUNNER_TEMP 'ytdock-version.txt'
 
           $process = Start-Process `
@@ -185,28 +226,29 @@ jobs:
           }
 
           if ($process.ExitCode -ne 0 -or $versionOutput -ne "YTDock $env:VERSION") {
-            Write-Error "Unexpected frozen executable version (exit $($process.ExitCode)): $versionOutput"
-            exit 1
+            throw "Unexpected frozen executable version (exit $($process.ExitCode)): $versionOutput"
           }
 
           $info = (Get-Item .\dist\YTDock.exe).VersionInfo
 
-          if ($info.ProductName -ne "YTDock" -or $info.ProductVersion -ne $env:VERSION -or $info.FileVersion -ne $env:VERSION) {
-            Write-Error "Unexpected executable metadata: $($info | Out-String)"
-            exit 1
+          if (
+            $info.ProductName -ne "YTDock" -or
+            $info.ProductVersion -ne $env:VERSION -or
+            $info.FileVersion -ne $env:VERSION
+          ) {
+            throw "Unexpected executable metadata: $($info | Out-String)"
           }
 
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DVersion=$env:VERSION" scripts\installer.iss
 
-          if ($LASTEXITCODE) {
-            exit $LASTEXITCODE
+          if ($LASTEXITCODE -ne 0) {
+            throw "Inno Setup failed with exit code $LASTEXITCODE"
           }
 
           $artifact = python scripts/build_config.py artifact-name windows "$env:VERSION"
 
-          if ($LASTEXITCODE -or -not (Test-Path "dist\$artifact")) {
-            Write-Error "Missing Windows installer artifact: $artifact"
-            exit 1
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path "dist\$artifact")) {
+            throw "Missing Windows installer artifact: $artifact"
           }
 
       - name: Generate checksums
@@ -244,11 +286,12 @@ jobs:
         with:
           pattern: YTDock-*
           path: artifacts
+          merge-multiple: false
 
       - name: Prepare release assets
         shell: bash
         run: |
-          set -euo pipefail
+          set -Eeuo pipefail
 
           mkdir -p release-assets
 
@@ -261,7 +304,7 @@ jobs:
             | wc -l)"
 
           if [[ "$package_count" -ne 4 ]]; then
-            echo "Expected 4 platform packages, found $package_count"
+            echo "::error::Expected 4 platform packages, found $package_count"
             exit 1
           fi
 
