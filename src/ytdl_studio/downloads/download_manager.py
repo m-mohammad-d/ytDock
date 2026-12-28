@@ -286,7 +286,12 @@ class DownloadManager(QObject):
     def active_tasks(self, *, include_paused: bool = True) -> list[DownloadTask]:
         tasks: list[DownloadTask] = []
         for task_id, runtime in self._runtimes.items():
-            if runtime.cancel_requested or runtime.process is None:
+            if runtime.cancel_requested:
+                continue
+            # Playlist tasks briefly have no process between two items. Keep
+            # them visible as active so the Active page does not tear down and
+            # recreate the row for every item transition.
+            if runtime.process is None and not runtime.item_states:
                 continue
             task = self._tasks.get(task_id)
             if task is None:
@@ -300,7 +305,13 @@ class DownloadManager(QObject):
         return self._repo.list_history(filters)
 
     def library(self) -> list[DownloadTask]:
-        return [task for task in self._repo.list_library() if any(Path(p).is_file() for p in task.output_paths)]
+        def has_existing_file(task: DownloadTask) -> bool:
+            paths = list(task.output_paths)
+            for item in task.items:
+                paths.extend(item.output_paths)
+            return any(Path(path).is_file() for path in paths)
+
+        return [task for task in self._repo.list_library() if has_existing_file(task)]
 
     def aggregate_speed(self) -> float:
         total = 0.0

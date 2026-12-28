@@ -10,7 +10,7 @@ from collections.abc import Iterable
 from pathlib import Path
 
 from ytdl_studio.core.exceptions import ValidationError
-from ytdl_studio.downloads.models import DownloadTask
+from ytdl_studio.downloads.models import DownloadStatus, DownloadTask
 from ytdl_studio.utils.formatting import to_storage_datetime
 from ytdl_studio.utils.redaction import redact_text
 
@@ -22,6 +22,14 @@ _MEDIA_EXTENSIONS = {
 
 def path_extension(path: str) -> str:
     return Path(path).suffix.lower().lstrip(".") if path else ""
+
+
+def _primary_media_path(paths: Iterable[str]) -> str:
+    candidates = [str(path) for path in paths if path]
+    for candidate in candidates:
+        if Path(candidate).suffix.lower() in _MEDIA_EXTENSIONS:
+            return candidate
+    return candidates[0] if candidates else ""
 
 
 def _iso(value) -> str:
@@ -80,7 +88,31 @@ class ExportService:
         return target
 
     def export_library_m3u(self, tasks: Iterable[DownloadTask], path: str | Path) -> Path:
-        return self.export_history(tasks, path, "m3u")
+        expanded: list[DownloadTask] = []
+        for task in tasks:
+            if not task.items:
+                expanded.append(task)
+                continue
+            item_tasks: list[DownloadTask] = []
+            for item in task.items:
+                if item.status != DownloadStatus.COMPLETED:
+                    continue
+                media = _primary_media_path(item.output_paths)
+                if not media:
+                    continue
+                item_tasks.append(task.with_changes(
+                    id=f"{task.id}:{item.index}",
+                    title=item.display_title,
+                    uploader=item.uploader or task.uploader,
+                    url=item.url or task.url,
+                    output_paths=(media,),
+                    items=(),
+                ))
+            if item_tasks:
+                expanded.extend(item_tasks)
+            elif task.output_paths:
+                expanded.append(task)
+        return self.export_history(expanded, path, "m3u")
 
 
 def _atomic_write_text(target: Path, content: str, *, encoding: str = "utf-8") -> None:
@@ -129,11 +161,11 @@ def _write_csv(target: Path, tasks: list[DownloadTask]) -> None:
 def _write_m3u(target: Path, tasks: list[DownloadTask]) -> None:
     lines = ["#EXTM3U"]
     for task in tasks:
-        output = task.primary_output
+        output = _primary_media_path(task.output_paths)
         if not output or task.status.value != "completed":
             continue
         extension = path_extension(output)
-        if extension and extension not in _MEDIA_EXTENSIONS:
+        if extension and f".{extension}" not in _MEDIA_EXTENSIONS:
             continue
         if "\n" in output or "\r" in output:
             continue

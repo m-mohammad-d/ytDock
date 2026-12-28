@@ -591,7 +591,7 @@ class AdvancedOptionsPage(QWidget):
             item = self.form_layout.takeAt(0)
             widget = item.widget()
             if widget is not None:
-                widget.setParent(None)
+                widget.hide()
                 widget.deleteLater()
 
     def _rebuild_form(self) -> None:

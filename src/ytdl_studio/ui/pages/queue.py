@@ -213,7 +213,10 @@ class QueuePage(QWidget):
 
     def _rebuild(self, tasks: list[DownloadTask]) -> None:
         for row in self._rows.values():
-            row.setParent(None)
+            # Keep the widget parented while deleteLater() is pending so
+            # PySide's Python wrapper cannot free the C++ object early.
+            self.rows_container.removeWidget(row)
+            row.hide()
             row.deleteLater()
         self._rows.clear()
         total = len(tasks)

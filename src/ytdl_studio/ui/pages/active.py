@@ -292,7 +292,12 @@ class ActivePage(QWidget):
 
     def _rebuild(self, tasks: list[DownloadTask]) -> None:
         for row in self._rows.values():
-            row.setParent(None)
+            # Keep Qt as the owner until the deferred delete runs. Calling
+            # setParent(None) first hands ownership back to Python, so the
+            # wrapper can free the C++ widget immediately and then Qt's
+            # deferred-delete event frees it a second time.
+            self.rows_container.removeWidget(row)
+            row.hide()
             row.deleteLater()
         self._rows.clear()
         for task in tasks:
